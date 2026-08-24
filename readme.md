@@ -1,6 +1,6 @@
 # Gas + Water Meter Pulse Logger & Flow-Rate Plotting System
 
-*A full end-to-end residential gas- and water-meter pulse logger using an ESP32, MQTT, SQLite storage, email-triggered commands, and daily flow-rate plots.*
+*A full end-to-end residential gas- and water-meter pulse logger using an ESP32, MQTT, SQLite storage, automatic flow-rate plots, Telegram control, and water-leak alarms.*
 
 ---
 
@@ -8,7 +8,9 @@
 
 This project monitors both a residential **gas meter** and a residential **mechanical water meter** using Hall-effect sensors connected to one ESP32.
 
-The ESP32 accumulates pulses into 5-minute bins and publishes both gas and water data in the same MQTT JSON message. A Raspberry Pi receives the MQTT payloads, stores them in SQLite, and runs separate gas and water plotting scripts.
+The ESP32 accumulates pulses into 5-minute bins and publishes both gas and water data in the same hourly MQTT JSON message. A Raspberry Pi receives the MQTT payloads, stores them unchanged in SQLite, runs separate gas and water plotting scripts, and runs an always-on water-leak monitor.
+
+The leak monitor analyses only the normal hourly `metering/counts` records. It sends positive water alarms through Telegram, accepts remote Telegram commands, and can run the existing gas/water plotting scripts on demand and send the resulting PNGs back to the chat.
 
 ### Main system components
 
@@ -19,11 +21,15 @@ The ESP32 accumulates pulses into 5-minute bins and publishes both gas and water
 - **Water sensor input:** ESP32 GPIO35
 - **Mosquitto MQTT broker** on Raspberry Pi
 - **SQLite database** on Raspberry Pi
-- **Python MQTT logger**
+- **Python MQTT logger:** `mqtt_logger.py`
 - **Gas plotting script:** `gas_plot_rate.py`
 - **Water plotting script:** `water_plot_rate.py`
-- **Python IMAP listener** for remote gas commands
+- **Water leak / Telegram controller:** `water_leak_monitor.py`
+- **Central water configuration:** `water_monitor.ini`
+- **Persistent runtime state:** `water_monitor_state.json`
+- **Legacy Python IMAP listener** for email-triggered commands
 - **Cron jobs** for automatic daily charts
+- **systemd service** for the water leak monitor
 
 ### Pulse scaling
 
@@ -32,10 +38,17 @@ Gas:
 1 pulse = 0.01 m³
 
 Water:
-currently treated as 1 pulse = 5 L
+current working calibration = 2.81 L/pulse
 ```
 
-The water pulse value is based on the meter/probe documentation and current field testing. A longer manual meter-reading comparison should still be used as the final calibration check.
+The water value is an **interim field calibration**, not a factory constant. The A3213 installation can see multiple magnetic threshold crossings per mechanical register revolution, so the final conversion must come from a long physical-meter comparison:
+
+```text
+litres_per_pulse =
+physical_meter_change_litres / logged_water_pulses
+```
+
+The current working value is stored centrally in `water_monitor.ini` and is shared by the water plotter and leak monitor.
 
 ---
 
@@ -44,42 +57,60 @@ The water pulse value is based on the meter/probe documentation and current fiel
 ```text
                          GAS METER
                     magnetic digit-wheel pulse
-                              │
-                              ▼
+                             │
+                             ▼
                         A3213 Hall
-                              │
-                           GPIO34
-                              │
-                              │
+                             │ GPIO34
+                             ▼
                     ┌──────────────────┐
                     │      ESP32       │
-                    │                  │
-                    │ gas  -> GPIO34   │
-                    │ water-> GPIO35   │
+                    │ gas   -> GPIO34  │
+                    │ water -> GPIO35  │
                     └──────────────────┘
-                              ▲
-                              │
-                           GPIO35
-                              │
-                       ~20 m CAT5
-                              │
+                             ▲
+                             │ GPIO35
+                             │ ~20 m CAT5
+                             │
                         A3213 Hall
-                              ▲
-                              │
-                  WATER METER PULSE PORT
+                             ▲
+                             │
+                  WATER METER PROBE PORT
                   mechanical volumetric meter
 
-                              │
-                              │ Wi-Fi / MQTT
-                              ▼
-                    ┌──────────────────┐
-                    │   Raspberry Pi   │
-                    │                  │
-                    │ Mosquitto        │
-                    │ SQLite           │
-                    │ plotting scripts │
-                    └──────────────────┘
+                             │
+                             │ Wi-Fi / MQTT
+                             ▼
+                    ┌───────────────────────┐
+                    │     Raspberry Pi      │
+                    │ Mosquitto             │
+                    │ mqtt_logger.py        │
+                    │ SQLite                │
+                    │ gas_plot_rate.py      │
+                    │ water_plot_rate.py    │
+                    │ water_leak_monitor.py │
+                    └───────────────────────┘
+                         │             │
+                         │             └── Telegram alarms / commands / plots
+                         └── daily cron plots / existing email functions
 ```
+
+The normal monitoring path is:
+
+```text
+ESP32 hourly metering/counts upload
+        ↓
+Mosquitto
+        ↓
+mqtt_logger.py
+        ↓
+SQLite mqtt_log.db
+        ↓
+water_leak_monitor.py
+        ↓
+water alarm state + Telegram control
+```
+
+The realtime debug topic is useful for commissioning, but the leak monitor deliberately ignores it.
 
 ---
 
@@ -315,7 +346,7 @@ The 20 m run has been bench-tested and operates correctly.
 
 The water meter is located in the lawn, while the ESP32 is near the house / electricity-meter area where mains-derived power and Wi-Fi are available.
 
-The permanent run therefore needs to cross:
+The permanent run crosses:
 
 - the side-of-house area,
 - paving / concrete,
@@ -324,7 +355,7 @@ The permanent run therefore needs to cross:
 
 A useful route identified at the concrete area is an existing approximately **8–10 mm-wide slab joint**.
 
-The intended approach is:
+The installed/proven approach is:
 
 1. Clear the slab joint.
 2. Recess a small protective tube / conduit into the joint.
@@ -332,11 +363,7 @@ The intended approach is:
 4. Bury the tube roughly 20–30 mm below the surface where practical.
 5. Backfill and/or seal the upper part of the joint.
 
-For the lawn:
-
-- make a narrow trench,
-- place the CAT5 inside small protective tubing,
-- bury it below normal gardening / mowing disturbance.
+For the lawn, the cable was routed through a narrow trench/protective path and buried below normal gardening and mowing disturbance.
 
 The cable should not simply be left as exposed bare indoor CAT5 where it can be cut, crushed, UV-damaged or waterlogged.
 
@@ -365,7 +392,7 @@ Each has its own:
 - hourly total,
 - 5-minute count array.
 
-The water channel currently uses a longer debounce interval than gas because normal water-meter pulses are slow and a conservative debounce is acceptable.
+Both gas and water currently use a 500 ms ISR debounce. Water commissioning showed that repeated water events separated by seconds or tens of seconds are real magnetic threshold crossings, not switch bounce, so increasing debounce is not an appropriate fix for those events.
 
 ---
 
@@ -587,10 +614,28 @@ instead of:
 counts
 ```
 
-Current assumed pulse constant:
+Water calibration is **not hard-coded in the plotter**. It is read from:
+
+```text
+/home/pi/gasmon/water_monitor.ini
+```
+
+Current configuration:
+
+```ini
+[calibration]
+litres_per_pulse = 2.81
+```
+
+The plotter also reads the database path and MQTT topic from the same INI.
+
+Plot-specific smoothing remains local to `water_plot_rate.py`:
 
 ```python
-PULSE_LITRES = 5.0
+RESAMPLE_GRID_S = 100.0
+CENTERED_EMA_RADIUS = 8
+CENTERED_EMA_DECAY = 2.0
+UNDERLAY_MODE = "pulses"
 ```
 
 Water Y-axis:
@@ -599,64 +644,54 @@ Water Y-axis:
 Flow rate (L/min)
 ```
 
-The rate calculation is:
+The pulse-to-pulse rate calculation is:
 
 ```text
-rate_L_per_min = PULSE_LITRES × 60 / pulse_interval_seconds
+rate_L_per_min =
+litres_per_pulse × 60 / pulse_interval_seconds
 ```
 
-For a 5 L pulse:
+At the current 2.81 L/pulse calibration, for example:
 
 ```text
-1 pulse every 5 minutes
-= 5 L / 5 min
-= 1 L/min
+1 pulse every 60 s  ≈ 2.81 L/min
+1 pulse every 169 s ≈ 1.00 L/min
 ```
 
-This creates a convenient direct numerical relationship between the raw 5-minute bin count and the average flow over that bin:
-
-```text
-1 pulse in 5-minute bin  -> 1 L/min average
-2 pulses                 -> 2 L/min average
-5 pulses                 -> 5 L/min average
-```
-
-The red plotted curve is still derived from inferred pulse-to-pulse timing and smoothed, rather than simply plotting bin counts.
-
-The raw underlay remains useful for checking the actual stored data.
+The plotted curve is derived from inferred pulse-to-pulse timing and smoothing rather than simply plotting the 5-minute bin counts. The raw underlay remains useful for checking the stored data.
 
 ---
 
 # 11. Water Pulse Calibration
 
-The factory-style meter documentation indicates that compatible meters with the appropriate register arrangement may produce a nominal pulse volume of:
+The factory probe documentation is useful for understanding the mechanical register, but the installed A3213 Hall sensor is **not equivalent to the factory reed probe**. Its final position can detect multiple magnetic threshold crossings during one mechanical revolution.
+
+Commissioning at the final sensor position commonly showed about four Hall events per 10 L register revolution, although occasional crossings can be missed. For that reason, the software must use an empirical whole-system calibration rather than assuming the factory 5 L/pulse value.
+
+A clean field comparison produced:
 
 ```text
-5 L per pulse
+physical meter change = 132.0 L
+logged Hall pulses     = 47
+
+132.0 / 47 = 2.8085 L/pulse
 ```
 
-The current installation is therefore configured as:
+The current working value is therefore:
 
-```text
-PULSE_LITRES = 5.0
+```ini
+[calibration]
+litres_per_pulse = 2.81
 ```
 
-Initial field checks support this value, but low-volume tests are strongly affected by pulse quantisation.
+This value remains provisional.
 
-For example, with 5 L/pulse:
+For a better final calibration:
 
-```text
-50 L usage ≈ 10 pulses
-```
-
-A start/end reading can differ by roughly one pulse depending on where the rotating magnet is relative to the Hall-switch threshold at each endpoint.
-
-For a reliable calibration:
-
-1. Record physical water-meter reading.
-2. Leave the logger running for at least 1–2 days.
+1. Record the physical water-meter reading.
+2. Leave the logger running over a long interval, preferably several hundred litres or more.
 3. Record the new physical meter reading.
-4. Sum `water_total` over the same interval.
+4. Sum the Hall pulses over the same interval.
 5. Calculate:
 
 ```text
@@ -664,11 +699,316 @@ litres_per_pulse =
 physical_meter_change_litres / logged_water_pulses
 ```
 
-A longer interval of a few hundred litres is preferable to a 20–50 L test.
+Then update only:
+
+```text
+/home/pi/gasmon/water_monitor.ini
+```
+
+Both the water plotter and leak monitor will use the revised value automatically.
 
 ---
 
-# 12. Cron Automation
+# 12. Water Leak Monitoring + Telegram Control
+
+## Files
+
+Main daemon:
+
+```text
+/home/pi/gasmon/water_leak_monitor.py
+```
+
+Configuration:
+
+```text
+/home/pi/gasmon/water_monitor.ini
+```
+
+Persistent runtime state:
+
+```text
+/home/pi/gasmon/water_monitor_state.json
+```
+
+Telegram bot token:
+
+```text
+/home/pi/gasmon/telegram.sec
+```
+
+The bot token remains local and must not be committed to Git.
+
+## Data source
+
+The leak monitor uses only:
+
+```text
+metering/counts
+```
+
+from the SQLite database.
+
+It deliberately ignores:
+
+```text
+metering/debug/pulse
+```
+
+even if realtime debug is enabled and the logger is recording those rows.
+
+The monitor polls SQLite every 10 seconds for a new normal hourly row:
+
+```sql
+SELECT MAX(timestamp)
+FROM log
+WHERE topic='metering/counts';
+```
+
+When the latest timestamp advances, it reconstructs the rolling water history from `water_counts` and re-runs the detectors.
+
+## Alarm states
+
+The highest active detector wins:
+
+```text
+high flow       -> URGENT
+sustained flow  -> SERIOUS
+slow leak       -> WARNING
+none            -> NORMAL
+```
+
+Only **positive alarm states** are sent to Telegram.
+
+When the measured condition returns to `NORMAL`:
+
+```text
+alarm repeats stop
+no "cleared" message is sent
+```
+
+Repeat timing:
+
+```ini
+[alerts]
+warning_repeat_minutes = 60
+serious_repeat_minutes = 10
+urgent_repeat_minutes = 1
+```
+
+## SERIOUS sustained-flow detector
+
+Always enabled.
+
+Current configuration:
+
+```ini
+[sustained_flow]
+minimum_duration_minutes = 45
+minimum_rate_lpm = 1.0
+allowed_zero_bins = 1
+```
+
+With 5-minute bins, the latest 45 minutes contains 9 bins.
+
+`SERIOUS` requires:
+
+```text
+average rate over the 45 min >= 1.0 L/min
+AND
+no more than one of the 9 bins is zero
+```
+
+This is intended to detect substantial near-continuous flow rather than ordinary intermittent household use.
+
+## URGENT high-flow detector
+
+Always enabled.
+
+Current configuration:
+
+```ini
+[high_flow]
+minimum_duration_minutes = 45
+minimum_rate_lpm = 5.0
+allowed_zero_bins = 0
+```
+
+`URGENT` requires:
+
+```text
+average rate over the 45 min >= 5.0 L/min
+AND
+all 9 five-minute bins contain water pulses
+```
+
+If both `SERIOUS` and `URGENT` are true, `URGENT` wins.
+
+## Slow-leak detector
+
+Slow-leak detection is **manual and disabled by default**.
+
+This is deliberate because normal household activity can resemble a tiny leak, and the evaporative cooling system can also consume water continuously at a slow rate outside winter.
+
+Slow-leak monitoring should normally be armed only when the house is unoccupied and background water use is expected to be negligible.
+
+Configuration:
+
+```ini
+[slow_leak]
+default_enabled = no
+period_hours = 24
+rate_window_hours = 3
+minimum_rate_lph = 0.8
+```
+
+When `/slow_on` is sent, the monitor starts a **fresh 24-hour observation period**. It does not use the previous occupied-house period to immediately make a slow-leak decision.
+
+After the 24-hour period is available:
+
+1. Take the most recent 24 hours.
+2. Slide a 3-hour window through it in 5-minute steps.
+3. Convert each 3-hour pulse total to L/hour.
+4. Find the **minimum** 3-hour rate across the entire 24 hours.
+5. Trigger `WARNING` only if that minimum never drops below 0.8 L/hour.
+
+Conceptually:
+
+```text
+minimum rolling 3-hour rate >= 0.8 L/h
+for the full 24-hour observation
+        -> WARNING
+```
+
+At the current 2.81 L/pulse calibration, one pulse in a 3-hour window corresponds to roughly:
+
+```text
+2.81 / 3 ≈ 0.94 L/h
+```
+
+so the 0.8 L/h threshold gives a little tolerance for pulse quantisation.
+
+If normal use never becomes quiet enough, very small leaks may simply be indistinguishable from legitimate household use. The detector is intentionally conservative rather than inventing confidence that the whole-house meter cannot provide.
+
+## Telegram commands
+
+The same always-running `water_leak_monitor.py` owns Telegram `getUpdates`, so there is only one consumer of bot commands.
+
+Supported commands:
+
+```text
+/status
+    Show monitor state, slow-leak arm status, settings and latest meter upload.
+
+/slow_on
+    Enable slow-leak detection and start a fresh 24-hour observation.
+
+/slow_off
+    Disable slow-leak detection immediately.
+
+/plot48
+    Generate and send both gas and water plots for the last 48 hours.
+
+/plot30
+    Generate and send both gas and water plots for the last 30 days.
+
+/water48
+    Generate and send the water plot for the last 48 hours.
+
+/water30
+    Generate and send the water plot for the last 30 days.
+
+/gas48
+    Generate and send the gas plot for the last 48 hours.
+
+/gas30
+    Generate and send the gas plot for the last 30 days.
+
+/help
+    Show the command list and descriptions.
+```
+
+Plot commands call the existing plotting scripts, for example:
+
+```text
+/water48
+    -> /usr/bin/python3 /home/pi/gasmon/water_plot_rate.py last48
+
+/gas30
+    -> /usr/bin/python3 /home/pi/gasmon/gas_plot_rate.py last30
+```
+
+The resulting PNG is sent back to the Telegram chat.
+
+Plot generation runs separately from the main monitoring loop so normal leak monitoring can continue.
+
+## Persistent runtime state
+
+`water_monitor_state.json` stores runtime control state such as:
+
+```json
+{
+  "slow_leak_enabled": false,
+  "slow_enabled_at": null,
+  "telegram_initialized": true,
+  "telegram_offset": 12345
+}
+```
+
+This allows the slow-leak armed/disarmed state and Telegram update offset to survive service restarts and Pi reboots.
+
+The state file is generated automatically; it is not a hand-edited configuration file.
+
+## systemd service
+
+Service:
+
+```text
+/etc/systemd/system/water_leak_monitor.service
+```
+
+Current service structure:
+
+```ini
+[Unit]
+Description=Water Leak Monitor
+After=network-online.target mqtt_logger.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/gasmon
+ExecStart=/usr/bin/python3 /home/pi/gasmon/water_leak_monitor.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Useful commands:
+
+```bash
+sudo systemctl restart water_leak_monitor.service
+systemctl status water_leak_monitor.service
+journalctl -u water_leak_monitor.service -f
+journalctl -u water_leak_monitor.service -n 20
+```
+
+`RestartSec=10` is systemd crash-restart delay. It is unrelated to the Python-side `poll_seconds = 10`.
+
+## Hourly-upload limitation
+
+The current ESP32 architecture still sends normal meter data hourly. Therefore the Pi cannot know about a new or cleared physical flow condition until a new hourly `metering/counts` upload arrives.
+
+Once an alarm state has been detected, however, Telegram repeats run on the Pi's own schedule between ESP32 uploads.
+
+A future ESP32 emergency-upload feature could reduce this detection latency without requiring a major redesign of the Pi-side monitor.
+
+---
+
+# 13. Cron Automation
 
 Gas daily chart:
 
@@ -711,7 +1051,7 @@ tail -50 /home/pi/gasmon/water_plot.log
 
 ---
 
-# 13. Email Listener
+# 14. Email Listener
 
 Service:
 
@@ -739,11 +1079,11 @@ reboot
 stop
 ```
 
-The water plot is currently run directly or by cron unless the listener is later extended with dedicated water commands.
+The email listener remains available as a legacy remote-control path. New gas/water plot control and leak-monitor control are handled more conveniently through Telegram.
 
 ---
 
-# 14. Security / Git Safety
+# 15. Security / Git Safety
 
 Secrets should not be committed to Git.
 
@@ -759,6 +1099,7 @@ Suggested `.gitignore` entries:
 
 ```gitignore
 yp.sec
+telegram.sec
 *.db
 *.log
 *.err
@@ -767,6 +1108,12 @@ rawdata.csv
 __pycache__/
 ```
 
+`telegram.sec` contains the Telegram bot token and must remain private.
+
+`water_monitor.ini` contains thresholds, paths and the Telegram chat ID but **not** the bot token, so it can be kept with the project source if desired.
+
+`water_monitor_state.json` is generated runtime state. It is not a credential, but it is normally better treated as local runtime data rather than a source-controlled configuration file.
+
 The ESP32 Wi-Fi password should also be kept in a separate local `secrets.h` or equivalent file rather than hardcoded into committed source.
 
 Do not put:
@@ -774,6 +1121,7 @@ Do not put:
 - Wi-Fi password,
 - Pi SSH password,
 - email app password,
+- Telegram bot token,
 
 into a committed README.
 
@@ -781,7 +1129,7 @@ Local IP addresses, MQTT topic names and filesystem paths are not authentication
 
 ---
 
-# 15. Water Troubleshooting
+# 16. Water Troubleshooting
 
 ## No water pulses
 
@@ -798,28 +1146,28 @@ Check:
 - Hall sensor is inserted deeply enough into the meter probe cavity.
 - Hall branded/bevelled face is oriented toward the internal magnet path.
 
-## Too many water pulses
+## More Hall events than the factory reed-probe count
 
-Possible causes:
+The installed A3213 can legitimately cross its magnetic threshold several times during one register revolution. Commissioning showed repeated event spacings of seconds or tens of seconds at normal flow, confirming that these are magnetic field crossings rather than electrical bounce.
 
-- Hall probe is positioned where the magnetic field crosses the sensor threshold more than expected.
-- Sensor movement inside the cavity.
-- Electrical noise.
-- Damaged or intermittent wiring.
-- Incorrect debounce configuration.
+Do not automatically treat multiple Hall events per revolution as noise, and do not attempt to fix them by increasing debounce.
 
-Use the realtime debug topic to inspect pulse timing if needed.
+Use the realtime debug topic to inspect pulse timing if needed:
+
+```bash
+mosquitto_sub -h localhost -t metering/debug/pulse -v | grep '"meter":"water"'
+```
 
 ## Missing water pulses
 
-Possible causes:
+Possible causes include:
 
-- Probe not deep enough.
-- Sensor face rotated away from the useful field.
-- Hall probe moved in the bore.
-- Long cable connection problem.
-- Pull-up/filter wiring fault.
-- Debounce too aggressive.
+- long cable connection problem,
+- pull-up/filter wiring fault,
+- sensor movement or mechanical disturbance,
+- occasional missed magnetic threshold crossings at the chosen fixed probe position.
+
+The installed probe position is treated as fixed; calibration should absorb the real long-term pulse yield rather than repeatedly repositioning the sensor.
 
 ## Water plot looks wrong
 
@@ -845,7 +1193,7 @@ ax_rate.set_ylabel("Flow rate (L/min)")
 
 ---
 
-# 16. Gas Troubleshooting
+# 17. Gas Troubleshooting
 
 ## Hall sensor not switching
 
@@ -871,13 +1219,16 @@ Check:
 
 ---
 
-# 17. Useful File Locations
+# 18. Useful File Locations
 
 ```text
 /home/pi/gasmon/mqtt_logger.py
 /home/pi/gasmon/email_listener.py
 /home/pi/gasmon/gas_plot_rate.py
 /home/pi/gasmon/water_plot_rate.py
+/home/pi/gasmon/water_leak_monitor.py
+/home/pi/gasmon/water_monitor.ini
+/home/pi/gasmon/water_monitor_state.json
 /home/pi/gasmon/rawdata_dump.py
 /home/pi/gasmon/realtime_pulse_email_alert.py
 
@@ -890,11 +1241,14 @@ Check:
 /home/pi/gasmon/water_plot.log
 
 /home/pi/gasmon/yp.sec
+/home/pi/gasmon/telegram.sec
+
+/etc/systemd/system/water_leak_monitor.service
 ```
 
 ---
 
-# 18. Summary
+# 19. Summary
 
 The system now monitors two utilities with one ESP32:
 
@@ -913,23 +1267,38 @@ A3213 inserted into factory meter pulse-probe hole
 47 nF GPIO-side filter
 100 nF Hall-supply bypass
 GPIO35
-currently 5 L/pulse
+current working calibration = 2.81 L/pulse
 ```
 
 Both channels are packed into one hourly MQTT JSON payload with 12 chronological 5-minute bins.
 
-The Raspberry Pi stores the complete JSON payload unchanged in SQLite, and separate plotting scripts reconstruct gas and water flow-rate histories.
+The Raspberry Pi stores the complete JSON payload unchanged in SQLite. Separate plotting scripts reconstruct gas and water flow-rate histories, while `water_leak_monitor.py` independently analyses the stored water history for leak conditions.
 
-Gas is plotted in:
-
-```text
-m³/hour
-```
-
-Water is plotted in:
+Water leak monitoring now has three severity levels:
 
 ```text
-L/min
+WARNING -> optional manually armed slow-leak detector
+SERIOUS -> sustained >=1 L/min flow over 45 minutes
+URGENT  -> sustained >=5 L/min flow over 45 minutes
 ```
 
-The water hardware has been proven to detect real meter pulses through the factory probe cavity and over the long CAT5 run. The remaining task is simply to accumulate enough physical meter usage to confirm the exact litres-per-pulse calibration over a longer interval.
+`SERIOUS` and `URGENT` are always active. Slow-leak detection is manually controlled because normal household use and the evaporative cooler can resemble tiny continuous consumption.
+
+Telegram provides both alarm delivery and remote control:
+
+```text
+/status
+/slow_on
+/slow_off
+/plot48
+/plot30
+/water48
+/water30
+/gas48
+/gas30
+/help
+```
+
+Alarm messages repeat while a positive condition persists. When the condition clears, repeats simply stop; no separate NORMAL/cleared notification is sent.
+
+The current water calibration is provisional. Continued physical-meter comparison should be used to refine `litres_per_pulse` in `water_monitor.ini`, after which both the water plotter and leak monitor automatically use the revised value.
