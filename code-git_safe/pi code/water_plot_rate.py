@@ -2,6 +2,7 @@
 # /home/pi/gasmon/water_plot_rate.py
 
 import sys
+import configparser
 import sqlite3
 import json
 import os
@@ -24,8 +25,14 @@ import email
 # CONFIGURATION
 # ======================================================
 
-DB_PATH = "/home/pi/gasmon/mqtt_log.db"
-TOPIC = "metering/counts"
+CONFIG_FILE = "/home/pi/gasmon/water_monitor.ini"
+_cfg = configparser.ConfigParser()
+if not _cfg.read(CONFIG_FILE):
+    raise RuntimeError(f"Cannot read {CONFIG_FILE}")
+
+DB_PATH = _cfg["general"]["db_path"]
+TOPIC = _cfg["general"]["mqtt_topic"]
+PULSE_LITRES = _cfg.getfloat("calibration", "litres_per_pulse")
 PNG_FILE = "/home/pi/gasmon/water_plot_rate.png"
 
 EMAIL_TO = "nathan.scott.rf@gmail.com"
@@ -42,7 +49,6 @@ with open(PASSWORD_FILE, "r", encoding="utf-8") as f:
 
 LOCAL_TZ = timezone(timedelta(hours=8))  # Perth GMT+8
 MAX_RANGE_SEC = 31 * 86400
-PULSE_LITRES = 5.0
 
 # Centered exponential moving-average settings.
 # Pulse-derived rates are first treated as constant-rate intervals between
