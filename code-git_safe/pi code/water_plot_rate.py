@@ -1,5 +1,35 @@
 #!/usr/bin/env python3
 # /home/pi/gasmon/water_plot_rate.py
+#
+# Water pulses are read from the configured SQLite/MQTT log.
+# Produces a time-series PNG and emails it to the configured recipient.
+#
+# COMMAND-LINE USAGE (no optional flags):
+#   python3 water_plot_rate.py last48
+#   python3 water_plot_rate.py last30
+#   python3 water_plot_rate.py YYYY-MM-DD YYYY-MM-DD
+#
+# AUTOMATIC PLOT SELECTION BY REQUESTED DURATION:
+#   Up to and including 10 days -> detailed flow rate: 100s resampling and
+#                                  centred EMA of inferred inter-pulse rates.
+#   More than 10 days           -> daily trend: centred 24h pulse-volume
+#                                  average sampled every 15m, then light EMA.
+#   Exactly 10 days uses the detailed mode. 'last48' uses detailed; 'last30'
+#   uses daily trend. There are no command-line smoothing overrides.
+#
+# EXAMPLES:
+#   python3 water_plot_rate.py 2026-11-01 2026-11-03  # 2 days: detailed
+#   python3 water_plot_rate.py 2026-11-01 2026-11-11  # 10 days: detailed
+#   python3 water_plot_rate.py 2026-11-01 2026-11-15  # 14 days: daily trend
+#   python3 water_plot_rate.py 2026-01-01 2026-11-01  # 304 days: daily trend
+#
+# NOTES:
+#   Explicit dates retain their existing interpretation: midnight UTC (08:00
+#   Perth time). Custom date ranges have NO 31-day limit.
+#   In daily mode, only complete centred 24h windows are plotted. The red
+#   curve ends 12h before the requested end; the final 12h are shaded.
+#   The blue raw-pulse underlay and reported totals cover the requested range.
+
 
 import sys
 import configparser
@@ -35,8 +65,8 @@ TOPIC = _cfg["general"]["mqtt_topic"]
 PULSE_LITRES = _cfg.getfloat("calibration", "litres_per_pulse")
 PNG_FILE = "/home/pi/gasmon/water_plot_rate.png"
 
-EMAIL_TO = "nathan.scott.rf@gmail.com"
-EMAIL_ACCOUNT = "nathanpaulscott@yahoo.com"
+EMAIL_TO = _cfg.get("email", "to", raw=True)
+EMAIL_ACCOUNT = _cfg.get("email", "account", raw=True)
 SMTP_SERVER = "smtp.mail.yahoo.com"
 SMTP_PORT = 465
 
@@ -48,7 +78,7 @@ with open(PASSWORD_FILE, "r", encoding="utf-8") as f:
 ###########################################
 
 LOCAL_TZ = timezone(timedelta(hours=8))  # Perth GMT+8
-MAX_RANGE_SEC = 31 * 86400
+AUTO_DAILY_THRESHOLD_DAYS = 10  # <= 10 days: detailed; > 10 days: daily trend.
 
 # Centered exponential moving-average settings.
 # Pulse-derived rates are first treated as constant-rate intervals between
@@ -58,6 +88,15 @@ MAX_RANGE_SEC = 31 * 86400
 RESAMPLE_GRID_S = 100.0       # 100 second grid. Try 300.0 for a calmer curve.
 CENTERED_EMA_RADIUS = 8       # 8 before + current + 8 after = 17 samples.
 CENTERED_EMA_DECAY = 2.0      # lower = more local; higher = flatter/smoother.
+
+# Daily mode (automatic for ranges longer than 10 days):
+# a pulse-based centred 24h mean followed by a light centred EMA.
+# The last complete averaging window reaches the requested end time, but its
+# centre (the last red point) is 12h before that end. Detail mode is unchanged.
+DAILY_AVG_WINDOW_S = 24 * 3600.0
+DAILY_AVG_GRID_S = 900.0       # 15-minute sample grid for the daily trend.
+DAILY_EMA_RADIUS = 12         # Additional smoothing: +/- 3 hours at 15m/grid.
+DAILY_EMA_DECAY = 4.0        # Exponential e-folding distance: 1 hour.
 
 # Blue underlay mode.
 #   "pulses"   = original raw DB pulse-count bins on a right-side y-axis
@@ -70,6 +109,7 @@ UNDERLAY_MODE = "pulses"
 # ======================================================
 
 def parse_args(argv: Sequence[str]) -> Tuple[float, float, datetime, datetime]:
+    """Interpret 'last48', 'last30', or two explicit YYYY-MM-DD dates."""
     args = list(argv)
 
     if len(args) == 1 and args[0].lower() == "last48":
@@ -101,16 +141,23 @@ def parse_args(argv: Sequence[str]) -> Tuple[float, float, datetime, datetime]:
         start_epoch = start_dt.replace(tzinfo=timezone.utc).timestamp()
         end_epoch = end_dt.replace(tzinfo=timezone.utc).timestamp()
 
-        if end_epoch - start_epoch > MAX_RANGE_SEC:
-            start_epoch = end_epoch - MAX_RANGE_SEC
-            print("NOTE: Range > 31 days — trimmed to last 31 days.")
-
         start_dt_local = datetime.fromtimestamp(start_epoch, LOCAL_TZ)
         end_dt_local = datetime.fromtimestamp(end_epoch, LOCAL_TZ)
         return start_epoch, end_epoch, start_dt_local, end_dt_local
 
-    print("Usage:\n  water_plot_rate.py last48\n  water_plot_rate.py last30\n  water_plot_rate.py <YYYY-MM-DD> <YYYY-MM-DD>")
+    print(
+        "Usage:\n"
+        "  water_plot_rate.py last48\n"
+        "  water_plot_rate.py last30\n"
+        "  water_plot_rate.py <YYYY-MM-DD> <YYYY-MM-DD>"
+    )
     raise SystemExit(1)
+
+
+def select_smoothing_mode(start_epoch: float, end_epoch: float) -> str:
+    """Use detailed EMA for <= 10 days, pulse-based daily trend for > 10."""
+    span_days = (end_epoch - start_epoch) / 86400.0
+    return "daily" if span_days > AUTO_DAILY_THRESHOLD_DAYS else "ema"
 
 
 # ======================================================
@@ -370,13 +417,71 @@ def centered_exponential_average(
 
 
 # ======================================================
+# DAILY-MODE ROLLING AVERAGE
+# ======================================================
+
+def rolling_daily_average(
+    pulse_epochs: Sequence[float],
+    start_dt: datetime,
+    end_dt: datetime,
+    window_s: float = DAILY_AVG_WINDOW_S,
+    grid_s: float = DAILY_AVG_GRID_S,
+) -> Tuple[List[datetime], List[float]]:
+    """Compute complete, centred pulse-volume rolling averages in L/min.
+
+    Every result uses an entire `window_s` time window, including zero-usage
+    periods. No partial windows are shown at the right edge: the last centre
+    is end_dt - window_s/2, whose averaging window ends exactly at end_dt.
+    This means the newest measured data ARE included, but the smoothed curve
+    stops half a window before the rightmost x-axis timestamp.
+
+    The caller retrieves an additional half-window of history before start_dt
+    for complete left-edge windows (when those DB records are available).
+    """
+    if window_s <= 0 or grid_s <= 0:
+        raise ValueError("window_s and grid_s must both be > 0")
+
+    start_epoch = start_dt.timestamp()
+    end_epoch = end_dt.timestamp()
+    last_centre = end_epoch - window_s / 2.0
+    if last_centre < start_epoch:
+        return [], []
+
+    grid = np.arange(start_epoch, last_centre, grid_s, dtype=float)
+    grid = np.append(grid, last_centre)  # Include final complete window exactly.
+
+    half_window = window_s / 2.0
+    left_edges = grid - half_window
+    right_edges = grid + half_window
+
+    pulses = np.sort(np.asarray(pulse_epochs, dtype=float))
+    counts = (
+        np.searchsorted(pulses, right_edges, side="left")
+        - np.searchsorted(pulses, left_edges, side="left")
+    )
+    rates = counts * PULSE_LITRES * 60.0 / window_s
+
+    times = [datetime.fromtimestamp(float(t), tz=LOCAL_TZ) for t in grid]
+    return times, [float(rate) for rate in rates]
+
+
+# ======================================================
 # PLOTTING
 # ======================================================
 
-def configure_time_axis(ax: plt.Axes, total_days: float) -> None:
-    # This is intentionally the same locator/formatter logic as the old
-    # working single-axis plot.
-    if total_days <= 2:
+def configure_time_axis(ax: plt.Axes, total_days: float, smoothing_mode: str = "ema") -> None:
+    # Daily mode gets readable daily labels; detail mode keeps its old logic.
+    if smoothing_mode == "daily":
+        if total_days > 45:
+            # Long custom ranges: automatically space labels to avoid clutter.
+            ax.xaxis.set_major_locator(mdates.AutoDateLocator(tz=LOCAL_TZ, maxticks=15))
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b %Y", tz=LOCAL_TZ))
+        else:
+            # Keep the familiar one-label-per-day format of 'last30'.
+            ax.xaxis.set_major_locator(mdates.DayLocator(interval=1, tz=LOCAL_TZ))
+            ax.xaxis.set_minor_locator(mdates.HourLocator(byhour=[0, 12], tz=LOCAL_TZ))
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b", tz=LOCAL_TZ))
+    elif total_days <= 2:
         ax.xaxis.set_major_locator(mdates.HourLocator(interval=1))
         ax.xaxis.set_minor_locator(mdates.MinuteLocator(byminute=[0, 15, 30, 45]))
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d %H:%M", tz=LOCAL_TZ))
@@ -513,6 +618,8 @@ def plot_rate_series(
     total_water_m3: float,
     total_pulses: int,
     output_file: str,
+    smoothing_mode: str = "ema",
+    daily_pulse_epochs: Optional[Sequence[float]] = None,
 ) -> None:
     fig, ax_rate = plt.subplots(figsize=(14, 5))
 
@@ -531,7 +638,56 @@ def plot_rate_series(
             end_dt=end_dt,
         )
 
-    if interval_starts and interval_ends and interval_rates:
+    if smoothing_mode == "daily":
+        # Daily mode counts pulse volumes over 24h windows, independently
+        # of the detailed mode's inter-pulse-rate model.
+        daily_times, daily_vals = rolling_daily_average(
+            daily_pulse_epochs if daily_pulse_epochs is not None else [],
+            start_dt,
+            end_dt,
+            grid_s=DAILY_AVG_GRID_S,
+        )
+        # Use the existing exponential smoother with settings for the coarser
+        # daily-trend grid. It smooths the *pulse-based mean*, not inter-pulse
+        # rates, so daily volume accounting is preserved as the source signal.
+        smooth_times, smooth_vals = centered_exponential_average(
+            daily_times, daily_vals,
+            radius=DAILY_EMA_RADIUS,
+            decay=DAILY_EMA_DECAY,
+        )
+
+        if mode == "raw_rate" and interval_starts and interval_ends and interval_rates:
+            grid_times, grid_vals = resample_rate_intervals_step(
+                interval_starts, interval_ends, interval_rates,
+            )
+            plot_unsmoothed_rate_underlay(ax_rate, grid_times, grid_vals)
+
+        ax_rate.plot(
+            smooth_times,
+            smooth_vals,
+            linewidth=1.5,
+            alpha=0.95,
+            color="red",
+            label="Centred 24h average + light EMA",
+        )
+
+        # The rightmost half-day is shaded rather than drawing misleading
+        # partial-window averages. The final red point already includes all
+        # measurements through the right-hand end of the plot.
+        ax_rate.axvspan(
+            end_dt - timedelta(seconds=DAILY_AVG_WINDOW_S / 2.0),
+            end_dt,
+            color="gray", alpha=0.10, linewidth=0,
+            label="No complete centred window",
+        )
+
+        # A daily mean is much smaller than instantaneous peak rates.
+        # Scale to the daily mean so the red line stays visible.
+        max_y = max(smooth_vals, default=0.0)
+        ax_rate.set_ylim(bottom=0, top=max_y * 1.10 if max_y > 0 else 1.0)
+        ax_rate.set_xlim(left=start_dt, right=end_dt)
+
+    elif smoothing_mode == "ema" and interval_starts and interval_ends and interval_rates:
         grid_times, grid_vals = resample_rate_intervals_step(
             interval_starts,
             interval_ends,
@@ -556,7 +712,7 @@ def plot_rate_series(
         ymax = max_y * 1.10 if max_y > 0 else 1.0
         ax_rate.set_ylim(bottom=0, top=ymax)
         ax_rate.set_xlim(left=start_dt, right=end_dt)
-    else:
+    elif smoothing_mode == "ema":
         ax_rate.text(
             0.5,
             0.5,
@@ -567,9 +723,11 @@ def plot_rate_series(
         )
         ax_rate.set_ylim(bottom=0, top=1)
         ax_rate.set_xlim(left=start_dt, right=end_dt)
+    else:
+        raise ValueError('smoothing_mode must be "ema" or "daily"')
 
     total_days = max((end_dt.timestamp() - start_dt.timestamp()) / 86400.0, 1e-9)
-    configure_time_axis(ax_rate, total_days)
+    configure_time_axis(ax_rate, total_days, smoothing_mode=smoothing_mode)
 
     ax_rate.axhline(0, linewidth=0.8)
     ax_rate.set_ylabel("Flow rate (L/min)")
@@ -644,6 +802,9 @@ def send_email(body: str, subj: str, files: Sequence[str], account: str, passwor
 
 def main() -> None:
     start_epoch, end_epoch, start_dt, end_dt = parse_args(sys.argv[1:])
+    smoothing_mode = select_smoothing_mode(start_epoch, end_epoch)
+    print(f"SMOOTHING MODE: {'daily' if smoothing_mode == 'daily' else 'detail'} (automatic)")
+
     rows = fetch_rows(DB_PATH, TOPIC, start_epoch, end_epoch)
 
     if not rows:
@@ -658,6 +819,16 @@ def main() -> None:
 
     interval_starts, interval_ends, interval_rates = build_rate_intervals(pulse_epochs)
 
+    daily_pulse_epochs: Optional[List[float]] = None
+    if smoothing_mode == "daily":
+        # Fetch 12h of history for correctly centred averages at the left edge.
+        # Original rows and pulse totals stay exactly as before.
+        extra_rows = fetch_rows(
+            DB_PATH, TOPIC, start_epoch - DAILY_AVG_WINDOW_S / 2.0, start_epoch,
+        )
+        extra_rows = [row for row in extra_rows if row[0] < start_epoch]
+        daily_pulse_epochs = build_inferred_pulse_epochs(extra_rows + rows)
+
     plot_rate_series(
         interval_starts=interval_starts,
         interval_ends=interval_ends,
@@ -669,6 +840,21 @@ def main() -> None:
         total_water_m3=total_water_m3,
         total_pulses=total_pulses,
         output_file=PNG_FILE,
+        smoothing_mode=smoothing_mode,
+        daily_pulse_epochs=daily_pulse_epochs,
+    )
+
+    smoothing_details = (
+        f"\nCentred rolling average: {DAILY_AVG_WINDOW_S / 3600:g} hours (pulse-based)"
+        f"\nDaily trend grid: {DAILY_AVG_GRID_S / 60:g} minutes"
+        f"\nDaily EMA: +/-{DAILY_EMA_RADIUS * DAILY_AVG_GRID_S / 3600:g} hours,"
+        f" decay={DAILY_EMA_DECAY:g} samples"
+        "\nFinal centred average is plotted 12 hours before the end;"
+        " its window includes measurements through the end."
+        if smoothing_mode == "daily"
+        else f"\nResample grid: {RESAMPLE_GRID_S / 60:.1f} minutes"
+             f"\nCentered EMA radius: ±{CENTERED_EMA_RADIUS} samples"
+             f"\nCentered EMA decay: {CENTERED_EMA_DECAY:.1f}"
     )
 
     body = (
@@ -676,12 +862,10 @@ def main() -> None:
         f"\nRange: {start_dt.strftime('%Y-%m-%d %H:%M')} → {end_dt.strftime('%Y-%m-%d %H:%M')}"
         f"\nTotal usage: {total_water_m3 * 1000.0:.1f} L ({total_water_m3:.3f} m³)"
         f"\nPulses: {total_pulses}"
-        f"\nResample grid: {RESAMPLE_GRID_S / 60:.1f} minutes"
-        f"\nCentered EMA radius: ±{CENTERED_EMA_RADIUS} samples"
-        f"\nCentered EMA decay: {CENTERED_EMA_DECAY:.1f}"
+        f"{smoothing_details}"
         f"\nUnderlay: {underlay_description()}"
         "\nPulse timing within each bin is inferred by even spacing."
-        "\n(trimmed to 31 days if applicable)\n"
+        "\n"
     )
 
     send_email(

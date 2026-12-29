@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import configparser
 import sys
 import sqlite3
 import csv
@@ -12,8 +13,13 @@ DB_PATH = "/home/pi/gasmon/mqtt_log.db"
 TOPIC   = "metering/counts"
 CSV_FILE = "/home/pi/gasmon/rawdata.csv"
 
-EMAIL_TO      = "nathan.scott.rf@gmail.com"
-EMAIL_ACCOUNT = "nathanpaulscott@yahoo.com"
+CONFIG_FILE = "/home/pi/gasmon/water_monitor.ini"
+_cfg = configparser.ConfigParser()
+if not _cfg.read(CONFIG_FILE):
+    raise RuntimeError(f"Cannot read {CONFIG_FILE}")
+
+EMAIL_TO = _cfg.get("email", "to", raw=True)
+EMAIL_ACCOUNT = _cfg.get("email", "account", raw=True)
 SMTP_SERVER   = "smtp.mail.yahoo.com"
 SMTP_PORT     = 465
 PASSWORD_FILE = "/home/pi/gasmon/yp.sec"

@@ -5,7 +5,8 @@
 #include "esp_task_wdt.h"
 #include "esp_idf_version.h"
 
-#define SENSOR_PIN 34   // Hall sensor (10k external pull-up)
+#define GAS_SENSOR_PIN   34   // Existing gas Hall sensor (10k external pull-up)
+#define WATER_SENSOR_PIN 35   // New water Hall sensor (4.7k external pull-up)
 
 // ===== DEBUG =====
 //debug test heatbeat so i can see the thing is working
@@ -37,6 +38,30 @@
 #define BIN_SECONDS      300
 #define NUM_BINS         12
 
+// ===== WATER LEAK DETECTOR =====
+// Independent, event-based detector. No 5-minute bins are used here.
+// A flow episode starts on the first water pulse and ends after a sufficiently
+// long pulse-free gap. Volume is inferred directly from meter pulses.
+#define WATER_LITRES_PER_PULSE          3.055f
+
+// Water-event thresholds. All use sustained average flow rate over the
+// current flow episode:
+//   HIGH_USAGE: >= 15 minutes AND average flow >= 8.0 L/min (advisory)
+//   SERIOUS:    >= 45 minutes AND average flow >= 1.0 L/min
+//   URGENT:     >= 45 minutes AND average flow >= 5.0 L/min
+#define HIGH_USAGE_MIN_DURATION_S       (15UL * 60UL)
+#define HIGH_USAGE_MIN_AVG_LPM          8.0f
+#define LEAK_SERIOUS_MIN_DURATION_S     (45UL * 60UL)
+#define LEAK_SERIOUS_MIN_AVG_LPM        1.0f
+#define LEAK_URGENT_MIN_DURATION_S      (45UL * 60UL)
+#define LEAK_URGENT_MIN_AVG_LPM         5.0f
+
+// At 1 L/min this meter produces one pulse about every 183 seconds.
+// Six minutes without a pulse is therefore a clear break in a qualifying
+// >=1 L/min flow episode, while still allowing normal meter pulse spacing.
+#define LEAK_EPISODE_END_GAP_S          (6UL * 60UL)
+#define LEAK_PUBLISH_RETRY_MS           30000UL
+
 // Keep this false for the same behaviour as your current sketch.
 // Set true later if you want to test not power-cycling WiFi every hour.
 #define KEEP_WIFI_ON_BETWEEN_UPLOADS false
@@ -52,7 +77,8 @@
 bool hardWdtTaskRegistered = false;
 
 // ISR debounce
-#define ISR_DEBOUNCE_US  500000ULL   // 500ms
+#define GAS_ISR_DEBOUNCE_US    500000ULL   // 500 ms
+#define WATER_ISR_DEBOUNCE_US  500000ULL   // 500 ms; separate so it can be tuned for water pulse rate
 
 // reboot timer
 #define REBOOT_INTERVAL_MS (24ULL * 60ULL * 60ULL * 1000ULL)
@@ -63,15 +89,14 @@ unsigned long lastUploadAttemptMs = 0;
 // =====================
 // WIFI / MQTT CONFIG
 // =====================
-const char* ssid        = "xxx";
-const char* password    = "xxx";
-const char* mqtt_server = "xxx";
+#include "gasmon_secrets.h"
 const int   mqtt_port   = 1883;
 const char* device_id   = "esp32_gas1";
 
 // MQTT topic
 const char* MQTT_PULSE_TOPIC = "metering/debug/pulse";
 const char* MQTT_TOPIC = "metering/counts";
+const char* MQTT_LEAK_TOPIC = "metering/leak";
 
 WiFiClient   espClient;
 PubSubClient client(espClient);
@@ -79,9 +104,20 @@ PubSubClient client(espClient);
 // =====================
 // STATE
 // =====================
+// Existing gas counters remain the legacy "counts"/"total" data in MQTT.
 volatile uint32_t counts[NUM_BINS] = {0};
 volatile uint32_t totalPulses      = 0;
 volatile uint64_t lastPulseUs      = 0;
+
+// New water counters use the same time bins, but are completely independent.
+volatile uint32_t waterCounts[NUM_BINS] = {0};
+volatile uint32_t waterTotalPulses      = 0;
+volatile uint64_t waterLastPulseUs      = 0;
+
+// Monotonic pulse serial used only by the event-based leak detector.
+// It is never reset by the hourly telemetry path. The main loop compares this
+// with its last processed value to discover new accepted water pulses.
+volatile uint32_t waterLeakPulseSerial  = 0;
 
 // currentBin is read inside the ISR, so keep it volatile.
 volatile uint32_t currentBin = 0;
@@ -94,8 +130,38 @@ int      lastRSSI  = -999;
 // Live pulse debug state
 //##################################################################
 volatile uint32_t pendingPulseDebugCount = 0;
+volatile uint32_t pendingWaterPulseDebugCount = 0;
 unsigned long lastLiveReconnectAttemptMs = 0;
 //##################################################################
+
+// ===============================================
+// WATER LEAK DETECTOR STATE
+// ===============================================
+enum LeakState {
+    LEAK_CLEAR = 0,
+    LEAK_HIGH_USAGE = 1,
+    LEAK_SERIOUS = 2,
+    LEAK_URGENT = 3
+};
+
+LeakState leakState = LEAK_CLEAR;
+
+// Flow-episode state. All timing uses esp_timer_get_time() so millis() wrap is
+// irrelevant. leakEpisodePulses is independent of the hourly water counters.
+bool      leakEpisodeActive = false;
+uint64_t  leakEpisodeStartUs = 0;
+uint64_t  leakEpisodeLastPulseUs = 0;
+uint32_t  leakEpisodePulses = 0;
+uint32_t  leakLastProcessedPulseSerial = 0;
+
+// Snapshot queued for immediate MQTT publication on a state change.
+bool      leakPublishPending = false;
+LeakState leakPendingState = LEAK_CLEAR;
+float     leakPendingVolumeL = 0.0f;
+float     leakPendingDurationMin = 0.0f;
+float     leakPendingAvgLpm = 0.0f;
+uint32_t  leakPendingPulses = 0;
+unsigned long lastLeakPublishAttemptMs = 0;
 
 
 // ===============================================
@@ -106,36 +172,45 @@ void debugPrintArraySnapshot() {
 
     noInterrupts();
     uint32_t localCounts[NUM_BINS];
+    uint32_t localWaterCounts[NUM_BINS];
     uint32_t localTotal = totalPulses;
-    for (int i = 0; i < NUM_BINS; i++) localCounts[i] = counts[i];
+    uint32_t localWaterTotal = waterTotalPulses;
+    for (int i = 0; i < NUM_BINS; i++) {
+        localCounts[i] = counts[i];
+        localWaterCounts[i] = waterCounts[i];
+    }
     uint32_t localBin = currentBin;
     interrupts();
 
     DBG_PRINT("[DEBUG] bin=");
     DBG_PRINT(localBin);
-    DBG_PRINT(", counts=[");
+    DBG_PRINT(", gas_counts=[");
     for (int i = 0; i < NUM_BINS; i++) {
         DBG_PRINT(localCounts[i]);
         if (i < NUM_BINS - 1) DBG_PRINT(",");
     }
-    DBG_PRINT("], total=");
-    DBG_PRINTLN(localTotal);
+    DBG_PRINT("], gas_total=");
+    DBG_PRINT(localTotal);
+    DBG_PRINT(", water_counts=[");
+    for (int i = 0; i < NUM_BINS; i++) {
+        DBG_PRINT(localWaterCounts[i]);
+        if (i < NUM_BINS - 1) DBG_PRINT(",");
+    }
+    DBG_PRINT("], water_total=");
+    DBG_PRINTLN(localWaterTotal);
 }
 
 
 // ===============================================
 // ISR — FALLING EDGE COUNTER
 // ===============================================
-void IRAM_ATTR pulseISR() {
+void IRAM_ATTR gasPulseISR() {
     static uint64_t lastAcceptedPulse = 0;
     uint64_t now = esp_timer_get_time();
 
-    if (now - lastAcceptedPulse < ISR_DEBOUNCE_US) return;
+    if (now - lastAcceptedPulse < GAS_ISR_DEBOUNCE_US) return;
     lastAcceptedPulse = now;
 
-    // Defensive guard: valid bins are 0..NUM_BINS-1 only.
-    // The old sketch could briefly expose currentBin == NUM_BINS
-    // during upload, causing counts[12] out-of-bounds corruption.
     uint32_t bin = currentBin;
     if (bin < NUM_BINS) {
         counts[bin]++;
@@ -143,13 +218,30 @@ void IRAM_ATTR pulseISR() {
         lastPulseUs = now;
     }
 
-    //##################################################################
-    // latch pulse for optional live MQTT debug
-    //##################################################################
     if (LIVE_PULSE_DEBUG_ENABLED) {
         pendingPulseDebugCount++;
     }
-    //##################################################################
+}
+
+
+void IRAM_ATTR waterPulseISR() {
+    static uint64_t lastAcceptedPulse = 0;
+    uint64_t now = esp_timer_get_time();
+
+    if (now - lastAcceptedPulse < WATER_ISR_DEBOUNCE_US) return;
+    lastAcceptedPulse = now;
+
+    uint32_t bin = currentBin;
+    if (bin < NUM_BINS) {
+        waterCounts[bin]++;
+        waterTotalPulses++;
+        waterLeakPulseSerial++;
+        waterLastPulseUs = now;
+    }
+
+    if (LIVE_PULSE_DEBUG_ENABLED) {
+        pendingWaterPulseDebugCount++;
+    }
 }
 
 
@@ -209,6 +301,251 @@ void wifiOff() {
     WiFi.mode(WIFI_OFF);
 }
 
+
+// ===============================================
+// WATER LEAK DETECTOR
+// ===============================================
+const char* leakStateName(LeakState state) {
+    switch (state) {
+        case LEAK_HIGH_USAGE: return "HIGH_USAGE";
+        case LEAK_SERIOUS:    return "SERIOUS";
+        case LEAK_URGENT:     return "URGENT";
+        default:              return "CLEAR";
+    }
+}
+
+void queueLeakPublish(
+    LeakState state,
+    float volumeL,
+    float durationMin,
+    float avgLpm,
+    uint32_t pulses
+) {
+    leakPublishPending = true;
+    leakPendingState = state;
+    leakPendingVolumeL = volumeL;
+    leakPendingDurationMin = durationMin;
+    leakPendingAvgLpm = avgLpm;
+    leakPendingPulses = pulses;
+    lastLeakPublishAttemptMs = 0;
+
+    DBG_PRINTF("[LEAK] State change -> %s, duration=%.2f min, volume=%.2f L, avg=%.3f L/min, pulses=%lu\n",
+               leakStateName(state),
+               durationMin,
+               volumeL,
+               avgLpm,
+               (unsigned long)pulses);
+}
+
+void startLeakEpisode(uint64_t pulseUs, uint32_t pulseCount) {
+    leakEpisodeActive = true;
+    leakEpisodeStartUs = pulseUs;
+    leakEpisodeLastPulseUs = pulseUs;
+    leakEpisodePulses = pulseCount;
+
+    DBG_PRINTF("[LEAK] Flow episode started, pulses=%lu\n",
+               (unsigned long)pulseCount);
+}
+
+void endLeakEpisode(uint64_t nowUs) {
+    if (!leakEpisodeActive) return;
+
+    const float durationMin =
+        (leakEpisodeLastPulseUs > leakEpisodeStartUs)
+        ? (leakEpisodeLastPulseUs - leakEpisodeStartUs) / 60000000.0f
+        : 0.0f;
+    const float volumeL = leakEpisodePulses * WATER_LITRES_PER_PULSE;
+    const float avgLpm = (durationMin > 0.0f) ? volumeL / durationMin : 0.0f;
+
+    DBG_PRINTF("[LEAK] Flow episode ended after gap: duration=%.2f min, volume=%.2f L, pulses=%lu\n",
+               durationMin,
+               volumeL,
+               (unsigned long)leakEpisodePulses);
+
+    // CLEAR is published only if an advisory/alarm was previously active.
+    // A normal household water-use episode does not generate MQTT leak traffic.
+    if (leakState != LEAK_CLEAR) {
+        leakState = LEAK_CLEAR;
+        queueLeakPublish(LEAK_CLEAR, volumeL, durationMin, avgLpm, leakEpisodePulses);
+    }
+
+    leakEpisodeActive = false;
+    leakEpisodeStartUs = 0;
+    leakEpisodeLastPulseUs = 0;
+    leakEpisodePulses = 0;
+}
+
+void evaluateLeakEpisode(uint64_t nowUs) {
+    // Snapshot the ISR-owned pulse serial and latest pulse time atomically.
+    uint32_t pulseSerial;
+    uint64_t latestPulseUs;
+    noInterrupts();
+    pulseSerial = waterLeakPulseSerial;
+    latestPulseUs = waterLastPulseUs;
+    interrupts();
+
+    // Process any accepted water pulses since the previous loop pass.
+    const uint32_t newPulses = pulseSerial - leakLastProcessedPulseSerial;
+    if (newPulses > 0) {
+        // If the previous episode had already gone quiet for longer than the
+        // allowed gap, close it before assigning the new pulse(s) to a new one.
+        if (leakEpisodeActive &&
+            latestPulseUs > leakEpisodeLastPulseUs &&
+            latestPulseUs - leakEpisodeLastPulseUs >
+                (uint64_t)LEAK_EPISODE_END_GAP_S * 1000000ULL) {
+            endLeakEpisode(nowUs);
+        }
+
+        if (!leakEpisodeActive) {
+            startLeakEpisode(latestPulseUs, newPulses);
+        } else {
+            leakEpisodePulses += newPulses;
+            leakEpisodeLastPulseUs = latestPulseUs;
+        }
+
+        leakLastProcessedPulseSerial = pulseSerial;
+    }
+
+    if (!leakEpisodeActive) return;
+
+    // No pulse for long enough means the water-use episode has finished.
+    if (nowUs > leakEpisodeLastPulseUs &&
+        nowUs - leakEpisodeLastPulseUs >=
+            (uint64_t)LEAK_EPISODE_END_GAP_S * 1000000ULL) {
+        endLeakEpisode(nowUs);
+        return;
+    }
+
+    const float durationS = (nowUs - leakEpisodeStartUs) / 1000000.0f;
+    const float durationMin = durationS / 60.0f;
+    const float volumeL = leakEpisodePulses * WATER_LITRES_PER_PULSE;
+    const float avgLpm = (durationMin > 0.0f) ? volumeL / durationMin : 0.0f;
+
+    LeakState newState = leakState;
+
+    // SERIOUS and URGENT are latched until the flow episode ends. SERIOUS can
+    // still escalate to URGENT. HIGH_USAGE is only an advisory: before a real
+    // leak alarm is reached it may return to CLEAR if the running average falls
+    // below 8 L/min.
+    if (leakState == LEAK_URGENT) {
+        newState = LEAK_URGENT;
+    }
+    else if (leakState == LEAK_SERIOUS) {
+        if (durationS >= LEAK_URGENT_MIN_DURATION_S &&
+            avgLpm >= LEAK_URGENT_MIN_AVG_LPM) {
+            newState = LEAK_URGENT;
+        } else {
+            newState = LEAK_SERIOUS;
+        }
+    }
+    else {
+        if (durationS >= LEAK_URGENT_MIN_DURATION_S &&
+            avgLpm >= LEAK_URGENT_MIN_AVG_LPM) {
+            newState = LEAK_URGENT;
+        }
+        else if (durationS >= LEAK_SERIOUS_MIN_DURATION_S &&
+                 avgLpm >= LEAK_SERIOUS_MIN_AVG_LPM) {
+            newState = LEAK_SERIOUS;
+        }
+        else if (durationS >= HIGH_USAGE_MIN_DURATION_S &&
+                 avgLpm >= HIGH_USAGE_MIN_AVG_LPM) {
+            newState = LEAK_HIGH_USAGE;
+        }
+        else {
+            newState = LEAK_CLEAR;
+        }
+    }
+
+    if (newState != leakState) {
+        leakState = newState;
+        queueLeakPublish(newState, volumeL, durationMin, avgLpm, leakEpisodePulses);
+    }
+}
+
+bool publishLeakState() {
+    char json[320];
+
+    const int pos = snprintf(
+        json, sizeof(json),
+        "{\"device\":\"%s\",\"state\":\"%s\",\"duration_min\":%.2f,"
+        "\"volume_l\":%.2f,\"avg_lpm\":%.3f,\"pulses\":%lu,"
+        "\"litres_per_pulse\":%.3f,\"episode_gap_s\":%lu}",
+        device_id,
+        leakStateName(leakPendingState),
+        leakPendingDurationMin,
+        leakPendingVolumeL,
+        leakPendingAvgLpm,
+        (unsigned long)leakPendingPulses,
+        WATER_LITRES_PER_PULSE,
+        (unsigned long)LEAK_EPISODE_END_GAP_S
+    );
+
+    if (pos < 0 || pos >= (int)sizeof(json)) {
+        DBG_PRINTLN("[LEAK] JSON buffer too small; publish skipped");
+        return false;
+    }
+
+    // Retained state means the Pi can reconnect later and immediately learn
+    // whether the ESP currently considers the meter CLEAR / HIGH_USAGE /
+    // SERIOUS / URGENT.
+    bool ok = client.publish(MQTT_LEAK_TOPIC, json, true);
+
+    if (ok) {
+        DBG_PRINTF("[LEAK] Published retained state to '%s': %s\n",
+                   MQTT_LEAK_TOPIC, json);
+        Serial.println(json);
+    } else {
+        DBG_PRINTF("[LEAK] Publish FAILED to topic '%s'\n", MQTT_LEAK_TOPIC);
+    }
+
+    return ok;
+}
+
+void handlePendingLeakPublish() {
+    if (!leakPublishPending) return;
+
+    const unsigned long nowMs = millis();
+    if (lastLeakPublishAttemptMs != 0 &&
+        nowMs - lastLeakPublishAttemptMs < LEAK_PUBLISH_RETRY_MS) {
+        return;
+    }
+    lastLeakPublishAttemptMs = nowMs;
+
+    DBG_PRINTF("[LEAK] Immediate publish requested for state %s\n",
+               leakStateName(leakPendingState));
+
+    if (WiFi.status() != WL_CONNECTED) {
+        wifiConnect();
+    }
+
+    if (WiFi.status() == WL_CONNECTED && !client.connected()) {
+        mqttConnect();
+    }
+
+    if (WiFi.status() == WL_CONNECTED && client.connected()) {
+        lastRSSI = WiFi.RSSI();
+
+        if (publishLeakState()) {
+            leakPublishPending = false;
+
+            // Give the network stack a brief chance to flush the outgoing packet.
+            unsigned long t1 = millis();
+            while (millis() - t1 < 150) {
+                client.loop();
+                delay(10);
+            }
+        }
+    } else {
+        DBG_PRINTLN("[LEAK] Publish deferred; WiFi/MQTT unavailable");
+    }
+
+    // Normal operating mode powers WiFi back down after the immediate leak publish.
+    // Live pulse debug mode intentionally keeps the connection alive.
+    if (!LIVE_PULSE_DEBUG_ENABLED) {
+        wifiOff();
+    }
+}
+
 //##################################################################
 // Ensure WiFi/MQTT is connected in live pulse debug mode
 //##################################################################
@@ -235,21 +572,33 @@ void ensureLiveDebugConnection() {
 // ===============================================
 // BIN SNAPSHOT
 // ===============================================
-void snapshotAndResetBins(uint32_t outCounts[NUM_BINS], uint32_t &outTotal) {
+void snapshotAndResetBins(
+    uint32_t outCounts[NUM_BINS],
+    uint32_t &outTotal,
+    uint32_t outWaterCounts[NUM_BINS],
+    uint32_t &outWaterTotal
+) {
     uint64_t now = esp_timer_get_time();
 
     noInterrupts();
     for (int i = 0; i < NUM_BINS; i++) {
         outCounts[i] = counts[i];
         counts[i] = 0;
+
+        outWaterCounts[i] = waterCounts[i];
+        waterCounts[i] = 0;
     }
     outTotal = totalPulses;
     totalPulses = 0;
+
+    outWaterTotal = waterTotalPulses;
+    waterTotalPulses = 0;
+
     currentBin = 0;
     interrupts();
 
     // Start the next hour immediately. Pulses during WiFi/MQTT upload
-    // are counted into bin 0 of the next hour, not lost or written OOB.
+    // are counted into bin 0 of the next hour.
     nextBin_us = now + (uint64_t)BIN_SECONDS * 1000000ULL;
 }
 
@@ -257,12 +606,19 @@ void snapshotAndResetBins(uint32_t outCounts[NUM_BINS], uint32_t &outTotal) {
 // ===============================================
 // JSON PUBLISH
 // ===============================================
-bool publishBinsSnapshot(const uint32_t localCounts[NUM_BINS], uint32_t localTotal) {
-    char json[384];
+bool publishBinsSnapshot(
+    const uint32_t localCounts[NUM_BINS],
+    uint32_t localTotal,
+    const uint32_t localWaterCounts[NUM_BINS],
+    uint32_t localWaterTotal
+) {
+    char json[512];
     int pos = 0;
 
+    // Keep existing "total" and "counts" fields as GAS for backward compatibility.
     pos += snprintf(json + pos, sizeof(json) - pos,
-                    "{\"device\":\"%s\",\"idx\":%lu,\"rssi\":%d,\"bin_s\":%d,\"total\":%lu,\"counts\":[",
+                    "{\"device\":\"%s\",\"idx\":%lu,\"rssi\":%d,\"bin_s\":%d,"
+                    "\"total\":%lu,\"counts\":[",
                     device_id,
                     (unsigned long)sendIndex,
                     lastRSSI,
@@ -273,6 +629,17 @@ bool publishBinsSnapshot(const uint32_t localCounts[NUM_BINS], uint32_t localTot
         pos += snprintf(json + pos, sizeof(json) - pos,
                         "%lu%s",
                         (unsigned long)localCounts[i],
+                        (i < NUM_BINS - 1) ? "," : "");
+    }
+
+    pos += snprintf(json + pos, sizeof(json) - pos,
+                    "],\"water_total\":%lu,\"water_counts\":[",
+                    (unsigned long)localWaterTotal);
+
+    for (int i = 0; i < NUM_BINS; i++) {
+        pos += snprintf(json + pos, sizeof(json) - pos,
+                        "%lu%s",
+                        (unsigned long)localWaterCounts[i],
                         (i < NUM_BINS - 1) ? "," : "");
     }
 
@@ -300,6 +667,7 @@ bool publishBinsSnapshot(const uint32_t localCounts[NUM_BINS], uint32_t localTot
     return ok;
 }
 
+
 //##################################################################
 // Publish live pulse debug messages if any are pending
 //##################################################################
@@ -309,28 +677,37 @@ void publishPulseDebugIfNeeded() {
     if (!client.connected()) return;
 
     while (true) {
-        uint32_t pending;
-        uint32_t totalSnapshot;
+        uint32_t pendingGas;
+        uint32_t pendingWater;
+        uint32_t gasTotalSnapshot;
+        uint32_t waterTotalSnapshot;
         uint32_t binSnapshot;
-        uint64_t pulseUsSnapshot;
+        uint64_t gasPulseUsSnapshot;
+        uint64_t waterPulseUsSnapshot;
 
         noInterrupts();
-        pending = pendingPulseDebugCount;
-        totalSnapshot = totalPulses;
+        pendingGas = pendingPulseDebugCount;
+        pendingWater = pendingWaterPulseDebugCount;
+        gasTotalSnapshot = totalPulses;
+        waterTotalSnapshot = waterTotalPulses;
         binSnapshot = currentBin;
-        pulseUsSnapshot = lastPulseUs;
+        gasPulseUsSnapshot = lastPulseUs;
+        waterPulseUsSnapshot = waterLastPulseUs;
         interrupts();
 
-        if (pending == 0) break;
+        if (pendingGas == 0 && pendingWater == 0) break;
 
+        const bool sendGas = (pendingGas > 0);
         String json = "{\"device\":\"";
         json += device_id;
+        json += "\",\"meter\":\"";
+        json += sendGas ? "gas" : "water";
         json += "\",\"pulse\":";
-        json += totalSnapshot;
+        json += sendGas ? gasTotalSnapshot : waterTotalSnapshot;
         json += ",\"bin\":";
         json += binSnapshot;
         json += ",\"time_us\":";
-        json += (unsigned long long)pulseUsSnapshot;
+        json += (unsigned long long)(sendGas ? gasPulseUsSnapshot : waterPulseUsSnapshot);
         json += ",\"uptime_ms\":";
         json += millis();
         json += "}";
@@ -342,8 +719,10 @@ void publishPulseDebugIfNeeded() {
             DBG_PRINTLN(json);
 
             noInterrupts();
-            if (pendingPulseDebugCount > 0) {
-                pendingPulseDebugCount--;
+            if (sendGas) {
+                if (pendingPulseDebugCount > 0) pendingPulseDebugCount--;
+            } else {
+                if (pendingWaterPulseDebugCount > 0) pendingWaterPulseDebugCount--;
             }
             interrupts();
         } else {
@@ -489,8 +868,15 @@ void handleBinsAndUpload() {
             check24HourRebootTimer();
 
             uint32_t uploadCounts[NUM_BINS];
+            uint32_t uploadWaterCounts[NUM_BINS];
             uint32_t uploadTotal = 0;
-            snapshotAndResetBins(uploadCounts, uploadTotal);
+            uint32_t uploadWaterTotal = 0;
+            snapshotAndResetBins(
+                uploadCounts,
+                uploadTotal,
+                uploadWaterCounts,
+                uploadWaterTotal
+            );
 
             lastUploadAttemptMs = millis();
 
@@ -512,7 +898,12 @@ void handleBinsAndUpload() {
 
             if (WiFi.status() == WL_CONNECTED && client.connected()) {
                 lastRSSI = WiFi.RSSI();
-                uploadSucceeded = publishBinsSnapshot(uploadCounts, uploadTotal);
+                uploadSucceeded = publishBinsSnapshot(
+                    uploadCounts,
+                    uploadTotal,
+                    uploadWaterCounts,
+                    uploadWaterTotal
+                );
 
                 unsigned long t1 = millis();
                 while (millis() - t1 < 300) {
@@ -541,10 +932,18 @@ void handleBinsAndUpload() {
             DBG_PRINTLN("[UPLOAD] Upload cycle complete. Bins already reset for next hour.");
 
             // 24h reboot is deferred until an upload has actually succeeded.
+            // Also defer while a water-flow episode/alarm is active so the
+            // leak detector cannot lose its event state during a routine reboot.
             if (rebootAfterNextUpload && uploadSucceeded) {
-                DBG_PRINTLN("[SYSTEM] 24h reboot armed and upload succeeded -> rebooting now");
-                delay(100);
-                esp_restart();
+                if (!leakEpisodeActive &&
+                    leakState == LEAK_CLEAR &&
+                    !leakPublishPending) {
+                    DBG_PRINTLN("[SYSTEM] 24h reboot armed and upload succeeded -> rebooting now");
+                    delay(100);
+                    esp_restart();
+                } else {
+                    DBG_PRINTLN("[SYSTEM] 24h reboot deferred because leak detector is active");
+                }
             }
 
             break;
@@ -571,14 +970,18 @@ void serialHeartbeat() {
         noInterrupts();
         uint32_t localBin = currentBin;
         uint32_t localTotal = totalPulses;
+        uint32_t localWaterTotal = waterTotalPulses;
         uint64_t localLastPulseUs = lastPulseUs;
+        uint64_t localWaterLastPulseUs = waterLastPulseUs;
         interrupts();
 
-        Serial.printf("[ALIVE] ms=%lu bin=%lu total=%lu lastPulseUs=%llu wifi=%d mqtt=%d heap=%u\n",
+        Serial.printf("[ALIVE] ms=%lu bin=%lu gas_total=%lu water_total=%lu gas_last_us=%llu water_last_us=%llu wifi=%d mqtt=%d heap=%u\n",
                       (unsigned long)millis(),
                       (unsigned long)localBin,
                       (unsigned long)localTotal,
+                      (unsigned long)localWaterTotal,
                       (unsigned long long)localLastPulseUs,
+                      (unsigned long long)localWaterLastPulseUs,
                       WiFi.status(),
                       client.connected(),
                       ESP.getFreeHeap());
@@ -602,7 +1005,8 @@ void setup() {
     DBG_PRINTLN("[BOOT] ESP32 gas meter starting");
     DBG_PRINTF("[BOOT] device_id=%s\n", device_id);
     DBG_PRINTF("[BOOT] BIN_SECONDS=%d, NUM_BINS=%d\n", BIN_SECONDS, NUM_BINS);
-    DBG_PRINTF("[BOOT] ISR_DEBOUNCE_US=%llu\n", ISR_DEBOUNCE_US);
+    DBG_PRINTF("[BOOT] GAS_ISR_DEBOUNCE_US=%llu\n", GAS_ISR_DEBOUNCE_US);
+    DBG_PRINTF("[BOOT] WATER_ISR_DEBOUNCE_US=%llu\n", WATER_ISR_DEBOUNCE_US);
     DBG_PRINTF("[BOOT] KEEP_WIFI_ON_BETWEEN_UPLOADS=%d\n", KEEP_WIFI_ON_BETWEEN_UPLOADS);
     DBG_PRINTF("[BOOT] CPU freq at start=%u MHz\n", getCpuFrequencyMhz());
     DBG_PRINTF("[BOOT] Free heap=%u\n", ESP.getFreeHeap());
@@ -611,15 +1015,20 @@ void setup() {
     WiFi.persistent(false);
     WiFi.setSleep(false);
     client.setSocketTimeout(5);     // limit MQTT connect/socket blocking
-    client.setBufferSize(384);      // match fixed JSON buffer size
+    client.setBufferSize(512);      // enlarged for gas + water JSON payload
 
-    pinMode(SENSOR_PIN, INPUT);
+    pinMode(GAS_SENSOR_PIN, INPUT);
+    pinMode(WATER_SENSOR_PIN, INPUT);
     delay(20);
 
-    DBG_PRINTF("[SENSOR] SENSOR_PIN=%d initial state=%d\n", SENSOR_PIN, digitalRead(SENSOR_PIN));
-    DBG_PRINTLN("[SENSOR] Attaching FALLING-edge interrupt");
+    DBG_PRINTF("[SENSOR] GAS_SENSOR_PIN=%d initial state=%d\n",
+               GAS_SENSOR_PIN, digitalRead(GAS_SENSOR_PIN));
+    DBG_PRINTF("[SENSOR] WATER_SENSOR_PIN=%d initial state=%d\n",
+               WATER_SENSOR_PIN, digitalRead(WATER_SENSOR_PIN));
+    DBG_PRINTLN("[SENSOR] Attaching FALLING-edge interrupts");
 
-    attachInterrupt(SENSOR_PIN, pulseISR, FALLING);
+    attachInterrupt(GAS_SENSOR_PIN, gasPulseISR, FALLING);
+    attachInterrupt(WATER_SENSOR_PIN, waterPulseISR, FALLING);
 
     uint64_t now = esp_timer_get_time();
     nextBin_us = now + (uint64_t)BIN_SECONDS * 1000000ULL;
@@ -634,7 +1043,13 @@ void setup() {
 
     setupHardWatchdog();
 
+    // Publish a retained CLEAR once after every boot so metering/leak always
+    // has a known current state, even before any advisory/alarm has occurred.
+    // The normal loop will connect WiFi/MQTT and send this queued state.
+    queueLeakPublish(LEAK_CLEAR, 0.0f, 0.0f, 0.0f, 0);
+
     DBG_PRINTF("[BIN] First boundary in %d seconds\n", BIN_SECONDS);
+    DBG_PRINTLN("[BOOT] Initial retained leak state queued: CLEAR");
     DBG_PRINTLN("[BOOT] Setup complete (NO SLEEP, ISR-based counting)");
 }
 
@@ -665,12 +1080,20 @@ void loop() {
             publishPulseDebugIfNeeded();
         }
 
+        evaluateLeakEpisode(esp_timer_get_time());
+        handlePendingLeakPublish();
         handleBinsAndUpload();
         delay(50);
         return;
     }
     //##################################################################
 
+    // Leak detection is independent of the hourly/bin telemetry scheduler.
+    // It is evaluated continuously from accepted water pulses.
+    evaluateLeakEpisode(esp_timer_get_time());
+
+    // Alarm publication gets priority over the routine hourly upload.
+    handlePendingLeakPublish();
     handleBinsAndUpload();
     delay(1000);
 }

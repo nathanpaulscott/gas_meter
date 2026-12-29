@@ -1,1 +1,32 @@
 working/
+
+# Private configuration, credentials and local update archives at any depth
+water_monitor*.ini*
+*.sec
+*.sec.*
+Gasmon_*Update*.zip
+Gasmon_Private*.zip
+
+# Generated Raspberry Pi data
+/code-git_safe/pi code/water_monitor_state.json*
+/code-git_safe/pi code/*.db
+/code-git_safe/pi code/*.db-*
+/code-git_safe/pi code/*.log
+/code-git_safe/pi code/*.err
+/code-git_safe/pi code/rawdata*.csv
+/code-git_safe/pi code/gas_plot_rate*.png
+/code-git_safe/pi code/water_plot_rate*.png
+/code-git_safe/pi code/__pycache__/
+/code-git_safe/pi code/*.py[cod]
+
+# Private ESP32 settings, exported firmware and local archives
+gasmon_secrets.h*
+/code-git_safe/sketches/**/build/
+/code-git_safe/sketches/**/*.bin
+/code-git_safe/sketches/**/*.elf
+/code-git_safe/sketches/**/*.hex
+Gasmon_Repo_Fix*.zip
+0a.gas and electricity meter*Copy*.zip
+
+# Repomix can embed private values from old and current source files
+repomix-output*

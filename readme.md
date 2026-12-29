@@ -8,9 +8,25 @@
 
 This project monitors both a residential **gas meter** and a residential **mechanical water meter** using Hall-effect sensors connected to one ESP32.
 
-The ESP32 accumulates pulses into 5-minute bins and publishes both gas and water data in the same hourly MQTT JSON message. A Raspberry Pi receives the MQTT payloads, stores them unchanged in SQLite, runs separate gas and water plotting scripts, and runs an always-on water-leak monitor.
+The ESP32 has two distinct responsibilities:
 
-The leak monitor analyses only the normal hourly `metering/counts` records. It sends positive water alarms through Telegram, accepts remote Telegram commands, and can run the existing gas/water plotting scripts on demand and send the resulting PNGs back to the chat.
+1. **Normal metering telemetry** — accumulate gas and water pulses into 5-minute bins and publish both channels once per hour on `metering/counts`.
+2. **Immediate water-leak detection** — independently track each continuous water-flow episode using elapsed time and inferred volume, and publish leak-state changes immediately on `metering/leak`.
+
+The Raspberry Pi runs Mosquitto, logs the normal hourly metering data to SQLite, produces gas/water plots, runs the optional long-term slow-leak detector, receives immediate ESP leak alarms, and delivers Telegram alerts.
+
+The leak architecture is deliberately split by responsibility:
+
+```text
+ESP32
+    ├── hourly metering/counts
+    │       └── Pi / SQLite / plots / optional slow-leak WARNING
+    │
+    └── immediate retained metering/leak
+            └── Pi ESP alarm monitor / SERIOUS / URGENT
+```
+
+The ESP32 does **not** require a real date/time clock for leak detection. It uses monotonic elapsed time only. The Raspberry Pi is the authoritative source for wall-clock date/time.
 
 ### Main system components
 
@@ -24,12 +40,14 @@ The leak monitor analyses only the normal hourly `metering/counts` records. It s
 - **Python MQTT logger:** `mqtt_logger.py`
 - **Gas plotting script:** `gas_plot_rate.py`
 - **Water plotting script:** `water_plot_rate.py`
-- **Water leak / Telegram controller:** `water_leak_monitor.py`
+- **Pi slow-leak monitor:** `water_leak_monitor_pi.py`
+- **ESP leak MQTT/alert monitor:** `water_leak_monitor_esp.py`
+- **Shared Telegram helper:** `water_telegram.py`
 - **Central water configuration:** `water_monitor.ini`
-- **Persistent runtime state:** `water_monitor_state.json`
+- **Persistent Pi slow-leak/Telegram state:** `water_monitor_state.json`
 - **Legacy Python IMAP listener** for email-triggered commands
 - **Cron jobs** for automatic daily charts
-- **systemd service** for the water leak monitor
+- **Separate systemd services** for the Pi slow-leak monitor and ESP leak alarm monitor
 
 ### Pulse scaling
 
@@ -38,17 +56,17 @@ Gas:
 1 pulse = 0.01 m³
 
 Water:
-current working calibration = 2.81 L/pulse
+current working calibration = 3.055 L/pulse
 ```
 
-The water value is an **interim field calibration**, not a factory constant. The A3213 installation can see multiple magnetic threshold crossings per mechanical register revolution, so the final conversion must come from a long physical-meter comparison:
+The water value is an **empirical whole-system calibration**, not a factory constant. The A3213 installation can see multiple magnetic threshold crossings per mechanical register revolution, so the conversion must come from physical-meter comparison:
 
 ```text
 litres_per_pulse =
 physical_meter_change_litres / logged_water_pulses
 ```
 
-The current working value is stored centrally in `water_monitor.ini` and is shared by the water plotter and leak monitor.
+The current working value is stored centrally in `water_monitor.ini`. The water plotter and Pi slow-leak detector read that value. The ESP also carries the same `3.055 L/pulse` constant because it must infer leak-event volume locally.
 
 ---
 
@@ -56,7 +74,7 @@ The current working value is stored centrally in `water_monitor.ini` and is shar
 
 ```text
                          GAS METER
-                    magnetic digit-wheel pulse
+                    magnetic digit-wheel
                              │
                              ▼
                         A3213 Hall
@@ -77,40 +95,64 @@ The current working value is stored centrally in `water_monitor.ini` and is shar
                   WATER METER PROBE PORT
                   mechanical volumetric meter
 
-                             │
-                             │ Wi-Fi / MQTT
-                             ▼
-                    ┌───────────────────────┐
-                    │     Raspberry Pi      │
-                    │ Mosquitto             │
-                    │ mqtt_logger.py        │
-                    │ SQLite                │
-                    │ gas_plot_rate.py      │
-                    │ water_plot_rate.py    │
-                    │ water_leak_monitor.py │
-                    └───────────────────────┘
-                         │             │
-                         │             └── Telegram alarms / commands / plots
-                         └── daily cron plots / existing email functions
-```
 
-The normal monitoring path is:
+             NORMAL TELEMETRY PATH
+             =====================
 
-```text
-ESP32 hourly metering/counts upload
-        ↓
-Mosquitto
-        ↓
+ESP32
+  │
+  │ hourly, non-retained
+  │ metering/counts
+  ▼
+Mosquitto on Raspberry Pi
+  │
+  ▼
 mqtt_logger.py
-        ↓
+  │
+  ▼
 SQLite mqtt_log.db
-        ↓
-water_leak_monitor.py
-        ↓
-water alarm state + Telegram control
+  ├── gas_plot_rate.py
+  ├── water_plot_rate.py
+  └── water_leak_monitor_pi.py
+          │
+          └── optional manually armed slow-leak WARNING
+
+
+             IMMEDIATE LEAK PATH
+             ===================
+
+Water pulses
+  │
+  ▼
+ESP32 event-based leak detector
+  │
+  │ retained state change
+  │ metering/leak
+  ▼
+Mosquitto on Raspberry Pi
+  │
+  ▼
+water_leak_monitor_esp.py
+  │
+  ├── SERIOUS
+  ├── URGENT
+  └── CLEAR
+        │
+        ▼
+water_telegram.py
+        │
+        ▼
+Telegram
 ```
 
-The realtime debug topic is useful for commissioning, but the leak monitor deliberately ignores it.
+The two leak paths are intentionally independent:
+
+- **Pi slow-leak monitoring** analyses stored hourly `water_counts` history and is intended for very small background leakage while the house is deliberately quiet.
+- **ESP leak monitoring** operates locally from live water pulses and does not wait for the hourly upload.
+
+`water_telegram.py` contains the shared Telegram transport and plot-command helpers. It is imported by the two monitor programs; it is not a separate daemon.
+
+The realtime pulse-debug topic is useful for commissioning but is not part of either leak decision path.
 
 ---
 
@@ -396,17 +438,29 @@ Both gas and water currently use a 500 ms ISR debounce. Water commissioning show
 
 ---
 
-# 6. MQTT Payload
+# 6. MQTT Topics and Payloads
 
-Both gas and water are published on the **same MQTT topic**:
+The ESP32 currently defines three MQTT topics:
+
+| Topic | Purpose | Retained | Normal status |
+|---|---|---:|---|
+| `metering/counts` | Hourly gas + water telemetry | No | Active |
+| `metering/leak` | Current ESP leak alarm state | Yes | Active |
+| `metering/debug/pulse` | Individual pulse troubleshooting stream | No | Disabled unless debug mode is enabled |
+
+## Hourly telemetry: `metering/counts`
+
+Gas and water are published together on:
 
 ```text
 metering/counts
 ```
 
-This was deliberately retained for backward compatibility with the existing gas logger and database structure.
+This remains the normal historical telemetry topic for backward compatibility with the existing logger/database structure.
 
-Example current payload:
+The publish is **non-retained**. Mosquitto does not maintain a current retained value for this topic; historical storage is handled by the Pi SQLite logger.
+
+Example payload:
 
 ```json
 {
@@ -451,11 +505,54 @@ index 1  = next interval
 index 11 = final 5-minute interval before upload
 ```
 
+## Immediate leak state: `metering/leak`
+
+The ESP32 publishes leak-state transitions immediately to:
+
+```text
+metering/leak
+```
+
+This topic is **retained**:
+
+```cpp
+client.publish(MQTT_LEAK_TOPIC, json, true);
+```
+
+Retained MQTT does **not** accumulate an unlimited history. Mosquitto keeps only the **latest retained message for this topic** and replaces it on the next retained publish.
+
+Possible states are:
+
+```text
+CLEAR
+SERIOUS
+URGENT
+```
+
+Example alarm payload:
+
+```json
+{
+  "device": "esp32_gas1",
+  "state": "SERIOUS",
+  "duration_min": 46.20,
+  "volume_l": 58.05,
+  "avg_lpm": 1.256,
+  "pulses": 19,
+  "litres_per_pulse": 3.055,
+  "episode_gap_s": 360
+}
+```
+
+The retained state allows `water_leak_monitor_esp.py` to reconnect or restart and immediately learn the most recently published ESP leak state.
+
+A normal household water-use episode that never becomes an alarm does **not** generate `metering/leak` traffic. `CLEAR` is published when a previously active ESP alarm episode ends.
+
 ---
 
 # 7. Debug Pulse Topic
 
-When the ESP32 is placed into realtime debug mode it publishes individual pulse events to:
+When the ESP32 is deliberately placed into realtime pulse-debug mode it publishes individual pulse events to:
 
 ```text
 metering/debug/pulse
@@ -481,7 +578,17 @@ gas
 water
 ```
 
-This was useful during commissioning to confirm that the two Hall inputs were being detected independently.
+This topic is **non-retained** and is intended only for commissioning/troubleshooting.
+
+Normal configuration:
+
+```cpp
+#define LIVE_PULSE_DEBUG_ENABLED false
+```
+
+When disabled, this topic produces no normal traffic.
+
+The `time_us` and `uptime_ms` fields are **elapsed-time values**, not real wall-clock timestamps.
 
 ---
 
@@ -511,7 +618,7 @@ CREATE TABLE log (
 
 The Raspberry Pi logger does not need separate gas and water tables.
 
-Both channels are stored together in the JSON message.
+Both channels are stored together in the hourly `metering/counts` JSON message.
 
 Gas and water are separated later by JSON key:
 
@@ -520,7 +627,7 @@ gas   -> counts
 water -> water_counts
 ```
 
-The logger subscribes to MQTT and records the complete message unchanged.
+The normal logger path records the complete `metering/counts` message unchanged. The immediate `metering/leak` alarm path does not depend on SQLite; `water_leak_monitor_esp.py` subscribes directly to Mosquitto.
 
 Useful live check:
 
@@ -624,7 +731,7 @@ Current configuration:
 
 ```ini
 [calibration]
-litres_per_pulse = 2.81
+litres_per_pulse = 3.055
 ```
 
 The plotter also reads the database path and MQTT topic from the same INI.
@@ -651,11 +758,11 @@ rate_L_per_min =
 litres_per_pulse × 60 / pulse_interval_seconds
 ```
 
-At the current 2.81 L/pulse calibration, for example:
+At the current 3.055 L/pulse calibration, for example:
 
 ```text
-1 pulse every 60 s  ≈ 2.81 L/min
-1 pulse every 169 s ≈ 1.00 L/min
+1 pulse every 60 s    ≈ 3.055 L/min
+1 pulse every 183.3 s ≈ 1.00 L/min
 ```
 
 The plotted curve is derived from inferred pulse-to-pulse timing and smoothing rather than simply plotting the 5-minute bin counts. The raw underlay remains useful for checking the stored data.
@@ -666,9 +773,9 @@ The plotted curve is derived from inferred pulse-to-pulse timing and smoothing r
 
 The factory probe documentation is useful for understanding the mechanical register, but the installed A3213 Hall sensor is **not equivalent to the factory reed probe**. Its final position can detect multiple magnetic threshold crossings during one mechanical revolution.
 
-Commissioning at the final sensor position commonly showed about four Hall events per 10 L register revolution, although occasional crossings can be missed. For that reason, the software must use an empirical whole-system calibration rather than assuming the factory 5 L/pulse value.
+Commissioning at the final sensor position commonly showed several Hall events per 10 L register revolution, and occasional crossings can be missed. For that reason, the software uses an empirical whole-system calibration rather than assuming the factory probe pulse value.
 
-A clean field comparison produced:
+An earlier clean field comparison produced:
 
 ```text
 physical meter change = 132.0 L
@@ -677,21 +784,29 @@ logged Hall pulses     = 47
 132.0 / 47 = 2.8085 L/pulse
 ```
 
-The current working value is therefore:
+That earlier result established the approximate scale but is no longer the active software value.
+
+The **current working calibration** is:
 
 ```ini
 [calibration]
-litres_per_pulse = 2.81
+litres_per_pulse = 3.055
 ```
 
-This value remains provisional.
+The ESP leak detector also uses:
 
-For a better final calibration:
+```cpp
+#define WATER_LITRES_PER_PULSE 3.055f
+```
+
+These two values should remain synchronized.
+
+For future calibration improvement:
 
 1. Record the physical water-meter reading.
 2. Leave the logger running over a long interval, preferably several hundred litres or more.
 3. Record the new physical meter reading.
-4. Sum the Hall pulses over the same interval.
+4. Sum the Hall pulses over exactly the same interval.
 5. Calculate:
 
 ```text
@@ -699,158 +814,208 @@ litres_per_pulse =
 physical_meter_change_litres / logged_water_pulses
 ```
 
-Then update only:
+Then update:
 
 ```text
 /home/pi/gasmon/water_monitor.ini
 ```
 
-Both the water plotter and leak monitor will use the revised value automatically.
+and the matching ESP constant before recompiling/flashing the ESP.
+
+The water plotter and Pi slow-leak detector obtain the value from `water_monitor.ini`; the ESP requires its own local copy because it must infer leak-event volume even when Wi-Fi is off.
 
 ---
 
 # 12. Water Leak Monitoring + Telegram Control
 
+The leak system is deliberately split into two independent detectors and a shared Telegram helper.
+
 ## Files
 
-Main daemon:
-
 ```text
-/home/pi/gasmon/water_leak_monitor.py
-```
-
-Configuration:
-
-```text
+/home/pi/gasmon/water_leak_monitor_pi.py
+/home/pi/gasmon/water_leak_monitor_esp.py
+/home/pi/gasmon/water_telegram.py
 /home/pi/gasmon/water_monitor.ini
-```
-
-Persistent runtime state:
-
-```text
 /home/pi/gasmon/water_monitor_state.json
-```
-
-Telegram bot token:
-
-```text
 /home/pi/gasmon/telegram.sec
 ```
 
-The bot token remains local and must not be committed to Git.
-
-## Data source
-
-The leak monitor uses only:
+Responsibilities:
 
 ```text
-metering/counts
+water_leak_monitor_pi.py
+    Pi-side optional slow-leak WARNING detector only
+    reads historical metering/counts data from SQLite
+    owns Telegram command polling (/slow_on, /slow_off, plots, etc.)
+
+water_leak_monitor_esp.py
+    immediate ESP alarm listener only
+    subscribes directly to metering/leak
+    handles CLEAR / SERIOUS / URGENT
+    handles SERIOUS/URGENT Telegram repeats
+
+water_telegram.py
+    shared Telegram API transport
+    send text
+    send photos
+    receive commands
+    plot-command helpers
 ```
 
-from the SQLite database.
+The old combined `water_leak_monitor.py` architecture is obsolete and should not be run alongside these split monitors.
 
-It deliberately ignores:
+## Required Python MQTT package
 
-```text
-metering/debug/pulse
+`water_leak_monitor_esp.py` uses Paho MQTT directly:
+
+```bash
+sudo apt update
+sudo apt install python3-paho-mqtt
 ```
 
-even if realtime debug is enabled and the logger is recording those rows.
+Verification:
 
-The monitor polls SQLite every 10 seconds for a new normal hourly row:
-
-```sql
-SELECT MAX(timestamp)
-FROM log
-WHERE topic='metering/counts';
+```bash
+python3 -c "import paho.mqtt.client as mqtt; print('Paho OK')"
 ```
 
-When the latest timestamp advances, it reconstructs the rolling water history from `water_counts` and re-runs the detectors.
+## MQTT broker configuration
 
-## Alarm states
+Mosquitto runs on the Raspberry Pi.
 
-The highest active detector wins:
-
-```text
-high flow       -> URGENT
-sustained flow  -> SERIOUS
-slow leak       -> WARNING
-none            -> NORMAL
-```
-
-Only **positive alarm states** are sent to Telegram.
-
-When the measured condition returns to `NORMAL`:
-
-```text
-alarm repeats stop
-no "cleared" message is sent
-```
-
-Repeat timing:
+Pi-side ESP monitor configuration:
 
 ```ini
-[alerts]
-warning_repeat_minutes = 60
-serious_repeat_minutes = 10
-urgent_repeat_minutes = 1
+[mqtt]
+broker = localhost
+port = 1883
+keepalive_seconds = 60
+client_id = water-leak-monitor-esp
+leak_topic = metering/leak
 ```
 
-## SERIOUS sustained-flow detector
-
-Always enabled.
-
-Current configuration:
-
-```ini
-[sustained_flow]
-minimum_duration_minutes = 45
-minimum_rate_lpm = 1.0
-allowed_zero_bins = 1
-```
-
-With 5-minute bins, the latest 45 minutes contains 9 bins.
-
-`SERIOUS` requires:
+Current broker listener configuration is compatible with this:
 
 ```text
-average rate over the 45 min >= 1.0 L/min
-AND
-no more than one of the 9 bins is zero
+listener 1883
+allow_anonymous true
 ```
 
-This is intended to detect substantial near-continuous flow rather than ordinary intermittent household use.
+The ESP connects to the Pi's LAN address on the same port; the Pi-side Python service uses `localhost`.
 
-## URGENT high-flow detector
+## Two independent leak detectors
 
-Always enabled.
+### 1. ESP immediate detector: SERIOUS / URGENT
 
-Current configuration:
+This detector runs completely on the ESP32 from live water-meter pulses.
 
-```ini
-[high_flow]
-minimum_duration_minutes = 45
-minimum_rate_lpm = 5.0
-allowed_zero_bins = 0
-```
+It does **not** use the 5-minute bins and does **not** wait for the hourly telemetry upload.
 
-`URGENT` requires:
+A flow episode starts when water pulses begin. The ESP tracks:
 
 ```text
-average rate over the 45 min >= 5.0 L/min
-AND
-all 9 five-minute bins contain water pulses
+episode start
+latest pulse
+pulse count
+inferred volume
+elapsed duration
+average L/min
 ```
 
-If both `SERIOUS` and `URGENT` are true, `URGENT` wins.
+Volume:
 
-## Slow-leak detector
+```text
+volume_l =
+episode_pulses × 3.055 L
+```
 
-Slow-leak detection is **manual and disabled by default**.
+Average flow:
 
-This is deliberate because normal household activity can resemble a tiny leak, and the evaporative cooling system can also consume water continuously at a slow rate outside winter.
+```text
+avg_lpm =
+volume_l / elapsed_minutes
+```
 
-Slow-leak monitoring should normally be armed only when the house is unoccupied and background water use is expected to be negligible.
+The episode ends after:
+
+```text
+6 minutes with no accepted water pulse
+```
+
+Current thresholds:
+
+```text
+SERIOUS
+    episode duration >= 45 minutes
+    AND average flow >= 1.0 L/min
+
+URGENT
+    episode duration >= 45 minutes
+    AND average flow >= 5.0 L/min
+```
+
+Within one episode, alarm severity is monotonic:
+
+```text
+CLEAR -> SERIOUS -> URGENT
+```
+
+It does not downgrade from SERIOUS back to CLEAR merely because the running average later drops. The alarm clears when the flow episode actually ends.
+
+When the state changes, the ESP immediately wakes/connects Wi-Fi/MQTT as required and publishes a retained state message to:
+
+```text
+metering/leak
+```
+
+Possible published states:
+
+```text
+SERIOUS
+URGENT
+CLEAR
+```
+
+A normal non-alarm household water-use episode produces no leak-state publication.
+
+### ESP timing model
+
+The ESP has **no reliable wall-clock/time-of-day source** and does not need one for leak detection.
+
+All ESP leak timing uses monotonic elapsed time from:
+
+```cpp
+esp_timer_get_time()
+```
+
+Therefore the ESP can reliably determine:
+
+```text
+45 minutes elapsed
+6 minutes since last pulse
+episode duration
+```
+
+without knowing the date or time of day.
+
+The ESP payload intentionally reports durations/rates/volumes rather than claiming a real timestamp.
+
+The Raspberry Pi is the authoritative source for real wall-clock date/time.
+
+### 2. Pi slow-leak detector: WARNING
+
+The slow-leak detector remains on the Pi because it is fundamentally a long-history analysis.
+
+It is implemented only in:
+
+```text
+water_leak_monitor_pi.py
+```
+
+and uses historical `metering/counts` records from SQLite.
+
+Slow-leak detection is **manual and disabled by default** because normal household activity and the evaporative cooler can resemble tiny continuous water consumption.
 
 Configuration:
 
@@ -862,15 +1027,15 @@ rate_window_hours = 3
 minimum_rate_lph = 0.8
 ```
 
-When `/slow_on` is sent, the monitor starts a **fresh 24-hour observation period**. It does not use the previous occupied-house period to immediately make a slow-leak decision.
+When `/slow_on` is sent, the Pi starts a **fresh 24-hour observation period**.
 
-After the 24-hour period is available:
+After 24 hours of eligible data:
 
 1. Take the most recent 24 hours.
 2. Slide a 3-hour window through it in 5-minute steps.
 3. Convert each 3-hour pulse total to L/hour.
-4. Find the **minimum** 3-hour rate across the entire 24 hours.
-5. Trigger `WARNING` only if that minimum never drops below 0.8 L/hour.
+4. Find the **minimum** 3-hour rate across the full 24 hours.
+5. Trigger `WARNING` only if that minimum never drops below `0.8 L/hour`.
 
 Conceptually:
 
@@ -880,25 +1045,95 @@ for the full 24-hour observation
         -> WARNING
 ```
 
-At the current 2.81 L/pulse calibration, one pulse in a 3-hour window corresponds to roughly:
+At `3.055 L/pulse`, one pulse in a 3-hour window corresponds to:
 
 ```text
-2.81 / 3 ≈ 0.94 L/h
+3.055 / 3 ≈ 1.02 L/h
 ```
 
-so the 0.8 L/h threshold gives a little tolerance for pulse quantisation.
+The detector is intentionally conservative.
 
-If normal use never becomes quiet enough, very small leaks may simply be indistinguishable from legitimate household use. The detector is intentionally conservative rather than inventing confidence that the whole-house meter cannot provide.
+## ESP alarm listener on the Pi
+
+`water_leak_monitor_esp.py` subscribes directly to:
+
+```text
+metering/leak
+```
+
+It does **not** read SQLite and does **not** recalculate whether a serious leak exists.
+
+The ESP has already made that decision.
+
+Paho MQTT runs its network loop in a background thread:
+
+```python
+client.connect_async(broker, port, keepalive)
+client.loop_start()
+```
+
+When a message arrives, `on_message()`:
+
+1. Parses the JSON.
+2. Accepts only `CLEAR`, `SERIOUS`, or `URGENT`.
+3. Passes the event directly to `EspLeakMonitor.handle_event()`.
+
+There is no intermediate event queue.
+
+The main Python thread simply checks once per second whether an existing SERIOUS/URGENT alarm is due for another Telegram repeat.
+
+## Retained leak state
+
+`metering/leak` is deliberately retained.
+
+Mosquitto keeps only **one latest retained message for the topic**, not a history.
+
+This means a Pi monitor restart normally behaves as:
+
+```text
+service starts
+    ↓
+subscribes to metering/leak
+    ↓
+Mosquitto immediately sends latest retained state
+    ↓
+CLEAR / SERIOUS / URGENT is restored
+```
+
+This is why the leak-state topic should remain retained.
+
+## Telegram alert repeat timing
+
+```ini
+[alerts]
+warning_repeat_minutes = 60
+serious_repeat_minutes = 10
+urgent_repeat_minutes = 1
+```
+
+Ownership is split:
+
+```text
+WARNING repeats
+    -> water_leak_monitor_pi.py
+
+SERIOUS / URGENT repeats
+    -> water_leak_monitor_esp.py
+```
+
+When the ESP sends `CLEAR`, the ESP monitor stops SERIOUS/URGENT repeats immediately.
 
 ## Telegram commands
 
-The same always-running `water_leak_monitor.py` owns Telegram `getUpdates`, so there is only one consumer of bot commands.
+Only `water_leak_monitor_pi.py` polls Telegram `getUpdates`, so there remains a single consumer of bot commands.
+
+`water_telegram.py` provides the shared Telegram implementation.
 
 Supported commands:
 
 ```text
 /status
-    Show monitor state, slow-leak arm status, settings and latest meter upload.
+    Show Pi slow-leak status.
 
 /slow_on
     Enable slow-leak detection and start a fresh 24-hour observation.
@@ -907,10 +1142,10 @@ Supported commands:
     Disable slow-leak detection immediately.
 
 /plot48
-    Generate and send both gas and water plots for the last 48 hours.
+    Generate and send gas + water plots for the last 48 hours.
 
 /plot30
-    Generate and send both gas and water plots for the last 30 days.
+    Generate and send gas + water plots for the last 30 days.
 
 /water48
     Generate and send the water plot for the last 48 hours.
@@ -925,26 +1160,14 @@ Supported commands:
     Generate and send the gas plot for the last 30 days.
 
 /help
-    Show the command list and descriptions.
+    Show the command list.
 ```
 
-Plot commands call the existing plotting scripts, for example:
-
-```text
-/water48
-    -> /usr/bin/python3 /home/pi/gasmon/water_plot_rate.py last48
-
-/gas30
-    -> /usr/bin/python3 /home/pi/gasmon/gas_plot_rate.py last30
-```
-
-The resulting PNG is sent back to the Telegram chat.
-
-Plot generation runs separately from the main monitoring loop so normal leak monitoring can continue.
+Plot commands call the existing plot scripts through `water_telegram.py`.
 
 ## Persistent runtime state
 
-`water_monitor_state.json` stores runtime control state such as:
+`water_monitor_state.json` stores Pi-side slow-leak and Telegram-command state such as:
 
 ```json
 {
@@ -955,23 +1178,17 @@ Plot generation runs separately from the main monitoring loop so normal leak mon
 }
 ```
 
-This allows the slow-leak armed/disarmed state and Telegram update offset to survive service restarts and Pi reboots.
+The ESP immediate alarm state is **not** stored in this file. Its current state is represented by the retained `metering/leak` MQTT message.
 
-The state file is generated automatically; it is not a hand-edited configuration file.
+## systemd services
 
-## systemd service
+Run the two monitors as separate services.
 
-Service:
-
-```text
-/etc/systemd/system/water_leak_monitor.service
-```
-
-Current service structure:
+Suggested Pi slow-leak service:
 
 ```ini
 [Unit]
-Description=Water Leak Monitor
+Description=Water PI Slow Leak Monitor
 After=network-online.target mqtt_logger.service
 Wants=network-online.target
 
@@ -979,7 +1196,7 @@ Wants=network-online.target
 Type=simple
 User=pi
 WorkingDirectory=/home/pi/gasmon
-ExecStart=/usr/bin/python3 /home/pi/gasmon/water_leak_monitor.py
+ExecStart=/usr/bin/python3 /home/pi/gasmon/water_leak_monitor_pi.py
 Restart=always
 RestartSec=10
 
@@ -987,24 +1204,67 @@ RestartSec=10
 WantedBy=multi-user.target
 ```
 
+Suggested ESP alarm service:
+
+```ini
+[Unit]
+Description=Water ESP Leak Alarm Monitor
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/gasmon
+ExecStart=/usr/bin/python3 /home/pi/gasmon/water_leak_monitor_esp.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Recommended unit names:
+
+```text
+/etc/systemd/system/water_leak_monitor_pi.service
+/etc/systemd/system/water_leak_monitor_esp.service
+```
+
+Do not also run the obsolete combined `water_leak_monitor.py` service.
+
 Useful commands:
 
 ```bash
-sudo systemctl restart water_leak_monitor.service
-systemctl status water_leak_monitor.service
-journalctl -u water_leak_monitor.service -f
-journalctl -u water_leak_monitor.service -n 20
+sudo systemctl daemon-reload
+sudo systemctl enable --now water_leak_monitor_pi.service
+sudo systemctl enable --now water_leak_monitor_esp.service
+
+systemctl status water_leak_monitor_pi.service
+systemctl status water_leak_monitor_esp.service
+
+journalctl -u water_leak_monitor_pi.service -f
+journalctl -u water_leak_monitor_esp.service -f
 ```
 
-`RestartSec=10` is systemd crash-restart delay. It is unrelated to the Python-side `poll_seconds = 10`.
+## Detection latency
 
-## Hourly-upload limitation
+The old SERIOUS/URGENT detector had an hourly-upload limitation because the Pi could only analyse new flow after `metering/counts` arrived.
 
-The current ESP32 architecture still sends normal meter data hourly. Therefore the Pi cannot know about a new or cleared physical flow condition until a new hourly `metering/counts` upload arrives.
+That limitation no longer applies to SERIOUS/URGENT.
 
-Once an alarm state has been detected, however, Telegram repeats run on the Pi's own schedule between ESP32 uploads.
+Current behaviour:
 
-A future ESP32 emergency-upload feature could reduce this detection latency without requiring a major redesign of the Pi-side monitor.
+```text
+SERIOUS / URGENT
+    detected locally on ESP
+    -> MQTT state publish immediately on threshold transition
+    -> Pi receives directly
+    -> Telegram alert
+
+slow-leak WARNING
+    remains dependent on hourly metering/counts history
+```
 
 ---
 
@@ -1226,9 +1486,13 @@ Check:
 /home/pi/gasmon/email_listener.py
 /home/pi/gasmon/gas_plot_rate.py
 /home/pi/gasmon/water_plot_rate.py
-/home/pi/gasmon/water_leak_monitor.py
+
+/home/pi/gasmon/water_leak_monitor_pi.py
+/home/pi/gasmon/water_leak_monitor_esp.py
+/home/pi/gasmon/water_telegram.py
 /home/pi/gasmon/water_monitor.ini
 /home/pi/gasmon/water_monitor_state.json
+
 /home/pi/gasmon/rawdata_dump.py
 /home/pi/gasmon/realtime_pulse_email_alert.py
 
@@ -1243,14 +1507,15 @@ Check:
 /home/pi/gasmon/yp.sec
 /home/pi/gasmon/telegram.sec
 
-/etc/systemd/system/water_leak_monitor.service
+/etc/systemd/system/water_leak_monitor_pi.service
+/etc/systemd/system/water_leak_monitor_esp.service
 ```
 
 ---
 
 # 19. Summary
 
-The system now monitors two utilities with one ESP32:
+The system monitors two utilities with one ESP32:
 
 ```text
 Gas:
@@ -1267,24 +1532,61 @@ A3213 inserted into factory meter pulse-probe hole
 47 nF GPIO-side filter
 100 nF Hall-supply bypass
 GPIO35
-current working calibration = 2.81 L/pulse
+current working calibration = 3.055 L/pulse
 ```
 
-Both channels are packed into one hourly MQTT JSON payload with 12 chronological 5-minute bins.
-
-The Raspberry Pi stores the complete JSON payload unchanged in SQLite. Separate plotting scripts reconstruct gas and water flow-rate histories, while `water_leak_monitor.py` independently analyses the stored water history for leak conditions.
-
-Water leak monitoring now has three severity levels:
+Normal gas and water telemetry is packed into one hourly, non-retained MQTT JSON payload:
 
 ```text
-WARNING -> optional manually armed slow-leak detector
-SERIOUS -> sustained >=1 L/min flow over 45 minutes
-URGENT  -> sustained >=5 L/min flow over 45 minutes
+metering/counts
 ```
 
-`SERIOUS` and `URGENT` are always active. Slow-leak detection is manually controlled because normal household use and the evaporative cooler can resemble tiny continuous consumption.
+with 12 chronological 5-minute bins.
 
-Telegram provides both alarm delivery and remote control:
+The Raspberry Pi stores those normal telemetry messages in SQLite and uses them for gas/water plotting and the optional manually armed Pi slow-leak detector.
+
+Leak monitoring is now deliberately split:
+
+```text
+WARNING
+    Pi-side optional slow-leak detector
+    historical metering/counts / SQLite
+
+SERIOUS
+    ESP-side live flow episode
+    >=45 min AND average >=1.0 L/min
+
+URGENT
+    ESP-side live flow episode
+    >=45 min AND average >=5.0 L/min
+```
+
+The ESP immediate leak detector is event-based rather than bin-based. A flow episode ends after six minutes without a water pulse.
+
+ESP state changes are published immediately to the retained topic:
+
+```text
+metering/leak
+```
+
+The Pi's `water_leak_monitor_esp.py` subscribes directly to this topic and handles SERIOUS/URGENT Telegram alerts. It does not recalculate the leak condition.
+
+The ESP uses only monotonic elapsed time and does not need a real date/time clock. The Raspberry Pi is the system's authoritative wall-clock source.
+
+The Python responsibilities are separated cleanly:
+
+```text
+water_leak_monitor_pi.py
+    slow leak WARNING + Telegram command handling
+
+water_leak_monitor_esp.py
+    retained MQTT leak-state listener + SERIOUS/URGENT alerts
+
+water_telegram.py
+    Telegram transport + plot-command helpers
+```
+
+Telegram commands remain:
 
 ```text
 /status
@@ -1299,6 +1601,14 @@ Telegram provides both alarm delivery and remote control:
 /help
 ```
 
-Alarm messages repeat while a positive condition persists. When the condition clears, repeats simply stop; no separate NORMAL/cleared notification is sent.
+Alarm repeat intervals are independent:
 
-The current water calibration is provisional. Continued physical-meter comparison should be used to refine `litres_per_pulse` in `water_monitor.ini`, after which both the water plotter and leak monitor automatically use the revised value.
+```text
+WARNING -> 60 min
+SERIOUS -> 10 min
+URGENT  -> 1 min
+```
+
+`metering/leak` remains retained intentionally: Mosquitto stores only the latest state, allowing the Pi leak service to recover the most recently published `CLEAR`, `SERIOUS`, or `URGENT` state after reconnect/restart.
+
+The current water calibration is `3.055 L/pulse` and should be kept synchronized between `water_monitor.ini` and the ESP constant.
